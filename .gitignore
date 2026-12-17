@@ -1,0 +1,11 @@
+/target/
+**/*.rs.bk
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.DS_Store
+.vscode/
+.idea/
+.claude/worktrees/
