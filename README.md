@@ -1,4 +1,4 @@
-# claudebase_engine
+# cloudbase_engine
 
 The public engine behind a personal multi-agent base of operations: the tooling (Rust and other scripts, services and CLIs)
 that lets agents on many nodes (servers, laptops, phones, microcontrollers) find work, coordinate and report back.
