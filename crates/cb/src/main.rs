@@ -153,6 +153,11 @@ enum ConfigAction {
 }
 
 fn main() -> ExitCode {
+    // Exit quietly when output is piped into something that stops reading, e.g. `cb events | head`.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     match run(cli) {
         Ok(code) => code,
