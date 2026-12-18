@@ -1,0 +1,137 @@
+//! `cb doctor`: checks this machine and its base. Changes nothing.
+
+use crate::base::{FoundBy, LOCAL_CONFIG};
+use crate::config::{self, Config};
+use crate::lint;
+use crate::report::{count, Level};
+use crate::setup::PRIVATE_PATHS;
+use crate::util::{self, git_ignores, git_tracked, is_git_repo, tilde};
+use std::path::Path;
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+enum Status {
+    Ok,
+    Warn,
+    Fail,
+}
+
+struct Doctor {
+    worst: Status,
+}
+
+impl Doctor {
+    fn say(&mut self, st: Status, what: &str) {
+        let tag = match st {
+            Status::Ok => "ok  ",
+            Status::Warn => "warn",
+            Status::Fail => "FAIL",
+        };
+        println!("  {tag} {what}");
+        self.worst = self.worst.max(st);
+    }
+}
+
+/// Returns true when nothing failed.
+pub fn run(base: &Path, found_by: FoundBy, sets: &[String]) -> bool {
+    let mut d = Doctor { worst: Status::Ok };
+    println!("cb {} checking the base at {}", env!("CARGO_PKG_VERSION"), tilde(base));
+
+    println!("\nBase and settings");
+    d.say(Status::Ok, &format!("base found by {}", found_by.describe()));
+    let cfg = match Config::load(base, sets) {
+        Ok(c) => c,
+        Err(e) => {
+            d.say(Status::Fail, &format!("settings cannot be read: {e:#}"));
+            return false;
+        }
+    };
+    let findings = config::check(&cfg);
+    let (e, w) = (count(&findings, Level::Error), count(&findings, Level::Warning));
+    let range = config::engine_range(&cfg);
+    if range.is_empty() {
+        d.say(
+            Status::Ok,
+            &format!("engine {} is inside the base's range {}", env!("CARGO_PKG_VERSION"), cfg.get_str("engine").unwrap_or_default()),
+        );
+    } else {
+        for f in range {
+            d.say(if f.level == Level::Error { Status::Fail } else { Status::Warn }, &f.message);
+        }
+    }
+    match (e, w) {
+        (0, 0) => d.say(Status::Ok, "cb config check: no problems"),
+        (0, w) => d.say(Status::Warn, &format!("cb config check: {w} warnings")),
+        (e, w) => d.say(Status::Fail, &format!("cb config check: {e} errors, {w} warnings")),
+    }
+
+    println!("\nThis machine");
+    if !base.join(LOCAL_CONFIG).exists() {
+        d.say(Status::Warn, &format!("no {LOCAL_CONFIG}; run `cb setup`"));
+    }
+    match cfg.get_str("node") {
+        None => d.say(Status::Warn, "no node set for this machine; run `cb setup`"),
+        Some(node) => {
+            let fleet = cfg.path("paths.fleet").unwrap_or_else(|| base.join("fleet"));
+            if fleet.join("nodes").join(format!("{node}.md")).exists() {
+                d.say(Status::Ok, &format!("node {node} has an entry in fleet/nodes/"));
+            } else {
+                d.say(Status::Warn, &format!("node {node} has no entry in fleet/nodes/; run `cb setup`"));
+            }
+        }
+    }
+    match util::tool_version("git") {
+        Some(v) => d.say(Status::Ok, &v),
+        None => d.say(Status::Fail, "git is not installed"),
+    }
+
+    println!("\nSecrets");
+    if is_git_repo(base) {
+        for (p, _) in PRIVATE_PATHS {
+            let tracked = git_tracked(base, p);
+            if !tracked.is_empty() {
+                d.say(
+                    Status::Fail,
+                    &format!("{p} is committed to git ({}); remove it from git and rotate its secrets", tracked.join(", ")),
+                );
+            } else if git_ignores(base, p) {
+                d.say(Status::Ok, &format!("{p} is git-ignored"));
+            } else {
+                d.say(Status::Fail, &format!("{p} is not git-ignored; run `cb setup`"));
+            }
+        }
+    } else {
+        d.say(Status::Warn, "the base is not a git repo, so nothing keeps secrets out of commits yet");
+    }
+    let secrets = base.join("secrets");
+    if let Some(m) = util::mode(&secrets) {
+        if m & 0o077 != 0 {
+            d.say(Status::Warn, &format!("secrets/ can be read by others (mode {m:o}); run `chmod 700 secrets` or `cb setup`"));
+        } else {
+            d.say(Status::Ok, "secrets/ is private to its owner");
+        }
+    }
+
+    println!("\nEntries");
+    let scan = lint::scan(&cfg);
+    let findings = lint::lint(&scan, &cfg);
+    let (e, w) = (count(&findings, Level::Error), count(&findings, Level::Warning));
+    let msg = format!("cb lint: {} entries, {} types, {e} errors, {w} warnings", scan.entries.len(), scan.registry.types.len());
+    d.say(
+        if e > 0 {
+            Status::Fail
+        } else if w > 0 {
+            Status::Warn
+        } else {
+            Status::Ok
+        },
+        &msg,
+    );
+
+    println!();
+    match d.worst {
+        Status::Ok => println!("All good."),
+        Status::Warn => println!("Working, with warnings above."),
+        Status::Fail => println!("Something needs fixing: see FAIL above."),
+    }
+    d.worst != Status::Fail
+}

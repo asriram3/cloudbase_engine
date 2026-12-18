@@ -1,0 +1,34 @@
+# Engine defaults: the lowest layer of every base's settings.
+# Merge order: these < config.yaml < config.local.yaml < CLOUDBASE_* variables < --set flags.
+
+paths:
+  data: ./data
+  agents: ./agents
+  fleet: ./fleet
+
+work:
+  lease: 10m
+  heartbeat: 2m
+
+budgets:
+  reserve: 20%
+
+sensitivity:
+  default: personal
+
+lint:
+  # Folders and files (relative to the base) that are not entries.
+  exclude:
+    - .git
+    - .scratch
+    - .obsidian
+    - .trash
+    - secrets
+    - node_modules
+    - target
+    - data/wiki/sources
+  # Markdown files with these names are repo instruction files, not entries.
+  not_entries:
+    - AGENTS.md
+    - CLAUDE.md
+    - README.md

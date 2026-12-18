@@ -1,0 +1,14 @@
+---
+id: agent-type
+type: type
+title: Agent type
+created: 2026-12-18
+updated: 2026-12-18
+sensitivity: open
+recommended: [clearance]
+fields:
+  clearance: { values: [open, personal, private] }
+---
+
+A role, such as manager or researcher. Its folder `agents/<type>/` holds `AGENT.md`, `skills/` and
+`learnings/`, shared by all its instances.

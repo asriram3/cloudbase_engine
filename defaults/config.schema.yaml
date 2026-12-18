@@ -1,0 +1,68 @@
+# The schema `cb config check` validates against.
+# Each key has a `type`; maps list their `keys`, or set `open: true` to allow any key.
+# `where: shared` keys belong in config.yaml, `where: local` keys in config.local.yaml.
+# Types: integer, string, path, url, duration (10m, 2h), percent (20%), version-range,
+#        boolean, list, map.
+
+version:
+  type: integer
+  where: shared
+  description: Layout version of the base. The engine supports 1.
+engine:
+  type: version-range
+  where: shared
+  description: The engine versions this base works with, e.g. ">=0.1, <0.2".
+paths:
+  type: map
+  description: Folders inside the base, relative to it.
+  keys:
+    data: { type: path }
+    agents: { type: path }
+    fleet: { type: path }
+hub:
+  type: map
+  keys:
+    url: { type: url, description: The hub's address on the private network. }
+work:
+  type: map
+  keys:
+    lease: { type: duration, description: How long a claim lasts without a heartbeat. }
+    heartbeat: { type: duration }
+budgets:
+  type: map
+  keys:
+    reserve: { type: percent, description: Share of each account kept back for the user. }
+chat:
+  type: map
+  keys:
+    adapter: { type: string }
+    server: { type: string }
+sensitivity:
+  type: map
+  keys:
+    default: { type: string, values: [open, personal, private] }
+apps:
+  type: map
+  open: true
+  description: Settings for each app, under apps.<name>.
+lint:
+  type: map
+  keys:
+    exclude: { type: list }
+    not_entries: { type: list }
+node:
+  type: string
+  where: local
+  description: This machine's node; matches an entry in fleet/nodes/.
+repos:
+  type: map
+  where: local
+  keys:
+    root: { type: path, description: Folder holding the repos, e.g. ~/dev. }
+    paths: { type: map, open: true, description: Repos that are not under root. }
+runner:
+  type: map
+  where: local
+  keys:
+    enabled: { type: boolean }
+    runtimes: { type: list }

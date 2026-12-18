@@ -1,0 +1,209 @@
+//! `cb setup`: prepares this machine for an existing base. Safe to rerun; never overwrites a choice.
+
+use crate::base::LOCAL_CONFIG;
+use crate::config::{self, Config};
+use crate::lint;
+use crate::report::{count, Level};
+use crate::util::{self, git_ignores, is_git_repo, tilde, today};
+use anyhow::{bail, Context, Result};
+use std::io::Write;
+use std::path::Path;
+
+pub struct Options {
+    pub node: Option<String>,
+    pub repos_root: Option<String>,
+    pub dry_run: bool,
+}
+
+/// Paths that must never be committed, and the .gitignore line that covers each.
+pub const PRIVATE_PATHS: &[(&str, &str)] = &[(LOCAL_CONFIG, "/config.local.yaml"), (".env", "/.env"), ("secrets/", "/secrets/")];
+
+struct Steps {
+    dry_run: bool,
+}
+
+impl Steps {
+    fn doing(&self, what: &str) {
+        println!("  + {}{what}", if self.dry_run { "would " } else { "" });
+    }
+    fn kept(&self, what: &str) {
+        println!("  = {what}");
+    }
+    fn note(&self, what: &str) {
+        println!("  ! {what}");
+    }
+}
+
+pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
+    let s = Steps { dry_run: opts.dry_run };
+    println!("Setting up this machine for the base at {}{}", tilde(base), if opts.dry_run { " (dry run: nothing changes)" } else { "" });
+
+    println!("\nTools");
+    match util::tool_version("git") {
+        Some(v) => s.kept(&format!("git: {v}")),
+        None => bail!("git is not installed; install it and rerun `cb setup`"),
+    }
+    for (tool, why) in [("claude", "Claude Code runtime"), ("tailscale", "private network client")] {
+        match util::tool_version(tool) {
+            Some(v) => s.kept(&format!("{tool}: {v}")),
+            None => s.note(&format!("{tool} not found ({why}); only needed if this machine uses it")),
+        }
+    }
+
+    println!("\nThis machine's settings ({LOCAL_CONFIG})");
+    let cfg = Config::load(base, sets)?;
+    let fleet = cfg.path("paths.fleet").unwrap_or_else(|| base.join("fleet"));
+    let local = base.join(LOCAL_CONFIG);
+    let node = if local.exists() {
+        let node = cfg.get_str("node");
+        s.kept(&format!("{LOCAL_CONFIG} exists; kept as it is (node: {})", node.as_deref().unwrap_or("not set")));
+        if let (Some(want), Some(have)) = (&opts.node, &node) {
+            if want != have {
+                s.note(&format!("--node {want} differs from the file's node {have}; edit {LOCAL_CONFIG} to change it"));
+            }
+        }
+        node
+    } else {
+        let node = match &opts.node {
+            Some(n) => n.clone(),
+            None => match guess_node(&fleet) {
+                Some(n) => n,
+                None => bail!(
+                    "cannot tell which node this machine is: no entry in {} matches the hostname {:?}.\nRerun with --node <name>.",
+                    tilde(&fleet.join("nodes")),
+                    util::hostname().unwrap_or_default()
+                ),
+            },
+        };
+        let root = opts.repos_root.clone().unwrap_or_else(|| base.parent().map(tilde).unwrap_or_else(|| "~/dev".into()));
+        let text = format!(
+            "# This machine's settings. Git-ignored: never commit it. See `cb help config`.\nnode: {node}\nrepos:\n  root: {root}\n"
+        );
+        s.doing(&format!("write {LOCAL_CONFIG} (node: {node}, repos root: {root})"));
+        if !opts.dry_run {
+            std::fs::write(&local, text).with_context(|| format!("cannot write {}", local.display()))?;
+        }
+        Some(node)
+    };
+
+    if let Some(node) = &node {
+        let entry = fleet.join("nodes").join(format!("{node}.md"));
+        if entry.exists() {
+            s.kept(&format!("node entry {} exists", rel(base, &entry)));
+        } else {
+            s.doing(&format!("create node entry {} (fill in its details later)", rel(base, &entry)));
+            if !opts.dry_run {
+                std::fs::create_dir_all(entry.parent().unwrap())?;
+                let d = today();
+                let host = util::hostname().unwrap_or_default();
+                std::fs::write(
+                    &entry,
+                    format!("---\nid: {node}\ntype: node\ntitle: {node}\ncreated: {d}\nupdated: {d}\nsensitivity: personal\nhostname: {host}\nroles: []\n---\n\nAdded by `cb setup`. Describe this machine here.\n"),
+                )?;
+            }
+        }
+    }
+
+    println!("\nSecrets (kept only on this machine)");
+    let secrets = base.join("secrets");
+    if secrets.is_dir() {
+        s.kept("secrets/ exists");
+        if util::mode(&secrets).is_some_and(|m| m & 0o077 != 0) {
+            s.doing("restrict secrets/ to its owner (mode 700)");
+            if !opts.dry_run {
+                util::set_mode(&secrets, 0o700)?;
+            }
+        }
+    } else {
+        s.doing("create secrets/ (mode 700)");
+        if !opts.dry_run {
+            std::fs::create_dir_all(&secrets)?;
+            util::set_mode(&secrets, 0o700)?;
+        }
+    }
+    let env = base.join(".env");
+    let example = base.join(".env.example");
+    if env.exists() {
+        s.kept(".env exists");
+    } else if example.exists() {
+        s.doing("create .env from .env.example (mode 600); fill in its values");
+        if !opts.dry_run {
+            std::fs::copy(&example, &env)?;
+            util::set_mode(&env, 0o600)?;
+        }
+    } else {
+        s.kept("no .env.example, so no .env is needed");
+    }
+
+    println!("\nKeeping private files out of git");
+    if is_git_repo(base) {
+        let missing: Vec<&str> = PRIVATE_PATHS.iter().filter(|(p, _)| !git_ignores(base, p)).map(|(_, line)| *line).collect();
+        if missing.is_empty() {
+            s.kept("config.local.yaml, .env and secrets/ are git-ignored");
+        } else {
+            s.doing(&format!("add {} to .gitignore", missing.join(", ")));
+            if !opts.dry_run {
+                let gi = base.join(".gitignore");
+                let mut text = std::fs::read_to_string(&gi).unwrap_or_default();
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str("\n# Private to each machine (added by cb setup)\n");
+                for line in &missing {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+                let mut f = std::fs::File::create(&gi)?;
+                f.write_all(text.as_bytes())?;
+            }
+        }
+    } else {
+        s.note("the base is not a git repo yet; run `git init` there, then rerun `cb setup`");
+    }
+
+    println!("\nChecks");
+    let cfg = Config::load(base, sets)?;
+    let findings = config::check(&cfg);
+    let (e, w) = (count(&findings, Level::Error), count(&findings, Level::Warning));
+    if e + w == 0 {
+        s.kept("cb config check: no problems")
+    } else {
+        s.note(&format!("cb config check: {e} errors, {w} warnings"))
+    }
+    let scan = lint::scan(&cfg);
+    let findings = lint::lint(&scan, &cfg);
+    let (e, w) = (count(&findings, Level::Error), count(&findings, Level::Warning));
+    let msg = format!("cb lint: {} entries, {e} errors, {w} warnings", scan.entries.len());
+    if e + w == 0 {
+        s.kept(&msg)
+    } else {
+        s.note(&format!("{msg}; run `cb lint` for details"))
+    }
+
+    println!("\nNot built yet (later engine versions add them here): tokens into secrets/, registering with the hub, `cb agents sync`, the tour.");
+    println!("Run `cb doctor` any time to check this machine.");
+    Ok(())
+}
+
+fn rel(base: &Path, p: &Path) -> String {
+    p.strip_prefix(base).map(|r| r.display().to_string()).unwrap_or_else(|_| p.display().to_string())
+}
+
+/// The node whose id or `hostname` field matches this machine's hostname.
+fn guess_node(fleet: &Path) -> Option<String> {
+    let host = util::hostname()?;
+    let dir = fleet.join("nodes");
+    for item in std::fs::read_dir(&dir).ok()?.flatten() {
+        let path = item.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).ok()?;
+        let e = crate::entries::parse(path.display().to_string(), &text);
+        let id = e.id().unwrap_or(e.stem()).to_string();
+        if id == host || e.str_field("hostname") == Some(host.as_str()) {
+            return Some(id);
+        }
+    }
+    None
+}

@@ -1,0 +1,234 @@
+//! `cb`: the Cloudbase engine.
+
+mod base;
+mod config;
+mod doctor;
+mod embedded;
+mod entries;
+mod help;
+mod init;
+mod lint;
+mod report;
+mod setup;
+mod types;
+mod util;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use report::{count, Level};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(name = "cb", version, about = "The Cloudbase engine: reads, checks and runs a base", disable_help_subcommand = true)]
+struct Cli {
+    /// The base folder. Otherwise CLOUDBASE_DIR, then the nearest folder upward with a config.yaml.
+    #[arg(long, global = true, value_name = "DIR")]
+    base: Option<PathBuf>,
+    /// Override one setting for this run, e.g. --set work.lease=5m. Repeatable.
+    #[arg(long = "set", global = true, value_name = "KEY=VALUE")]
+    sets: Vec<String>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Read and check settings.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Check every entry against its type, ids, dates and links.
+    Lint {
+        /// Print findings as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Also show info lines, such as unset recommended fields.
+        #[arg(long, short)]
+        verbose: bool,
+        /// Fail on warnings too.
+        #[arg(long)]
+        strict: bool,
+    },
+    /// List the types, or show one with its fields.
+    Types {
+        /// A type id, e.g. ticket.
+        id: Option<String>,
+    },
+    /// Create a new base from the generic starter template. Never overwrites a file.
+    Init {
+        dir: PathBuf,
+        /// Show what would be created without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Prepare this machine for the base. Safe to rerun.
+    Setup {
+        /// This machine's node name, if its hostname matches no node entry.
+        #[arg(long)]
+        node: Option<String>,
+        /// The folder holding your repos; defaults to the base's parent folder.
+        #[arg(long)]
+        repos_root: Option<String>,
+        /// Show what would change without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Check this machine and its base. Changes nothing.
+    Doctor,
+    /// Read the engine's docs: cb help, or cb help <topic>.
+    Help { topic: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Print a merged setting, or all settings with no key.
+    Get {
+        /// A dotted key, e.g. work.lease.
+        key: Option<String>,
+        /// Also say which layer set it.
+        #[arg(long)]
+        source: bool,
+        /// Print as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate config.yaml, config.local.yaml, CLOUDBASE_* variables and --set flags.
+    Check {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("cb: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    let ok = |b: bool| if b { ExitCode::SUCCESS } else { ExitCode::from(1) };
+    match cli.command {
+        Command::Help { topic } => {
+            help::run(topic.as_deref())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Init { dir, dry_run } => {
+            init::run(&dir, dry_run)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Types { id } => {
+            let (base, _) = base::find(cli.base.as_deref())?;
+            let cfg = config::Config::load(&base, &cli.sets)?;
+            let scan = lint::scan(&cfg);
+            show_types(&scan.registry, id.as_deref())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Config { action } => {
+            let (base, _) = base::find(cli.base.as_deref())?;
+            let cfg = config::Config::load(&base, &cli.sets)?;
+            match action {
+                ConfigAction::Get { key, source, json } => {
+                    let value = match &key {
+                        Some(k) => cfg.get(k).cloned().with_context(|| format!("`{k}` is not set"))?,
+                        None => cfg.merged.clone(),
+                    };
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&value)?);
+                    } else {
+                        println!("{}", config::render(&value)?);
+                    }
+                    if let (true, Some(k)) = (source, &key) {
+                        eprintln!("(set by {})", cfg.source_of(k).unwrap_or("?"));
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                ConfigAction::Check { json } => {
+                    let findings = config::check(&cfg);
+                    if json {
+                        report::print_json(&findings)?;
+                    } else {
+                        report::print(&findings, true);
+                    }
+                    Ok(ok(count(&findings, Level::Error) == 0))
+                }
+            }
+        }
+        Command::Lint { json, verbose, strict } => {
+            let (base, _) = base::find(cli.base.as_deref())?;
+            let cfg = config::Config::load(&base, &cli.sets)?;
+            let scan = lint::scan(&cfg);
+            let findings = lint::lint(&scan, &cfg);
+            if json {
+                report::print_json(&findings)?;
+            } else {
+                println!("Checked {} entries against {} types.", scan.entries.len(), scan.registry.types.len());
+                report::print(&findings, verbose);
+            }
+            let bad = count(&findings, Level::Error) + if strict { count(&findings, Level::Warning) } else { 0 };
+            Ok(ok(bad == 0))
+        }
+        Command::Setup { node, repos_root, dry_run } => {
+            let (base, _) = base::find(cli.base.as_deref())?;
+            setup::run(&base, &cli.sets, &setup::Options { node, repos_root, dry_run })?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Doctor => {
+            let (base, by) = base::find(cli.base.as_deref())?;
+            Ok(ok(doctor::run(&base, by, &cli.sets)))
+        }
+    }
+}
+
+fn show_types(reg: &types::Registry, id: Option<&str>) -> Result<()> {
+    match id {
+        None => {
+            println!("{:<14} {:<10} DEFINED IN", "TYPE", "EXTENDS");
+            for t in reg.types.values() {
+                let parent = t.extends.clone().unwrap_or_else(|| if t.id == types::ROOT { "-".into() } else { types::ROOT.into() });
+                let src = if t.overrides_engine { format!("{} (replaces the engine's)", t.source) } else { t.source.clone() };
+                println!("{:<14} {:<10} {}", t.id, parent, src);
+            }
+        }
+        Some(id) => {
+            let t = reg.types.get(id).with_context(|| format!("no type `{id}`; `cb types` lists them"))?;
+            let r = reg.resolve(id).expect("known type resolves");
+            println!("{} ({})", t.title.clone().unwrap_or_else(|| id.to_string()), id);
+            println!("defined in: {}", t.source);
+            println!("chain:      {}", r.chain.join(" < "));
+            println!("required:   {}", r.required.join(", "));
+            println!("recommended: {}", if r.recommended.is_empty() { "-".into() } else { r.recommended.join(", ") });
+            if let Some(f) = &r.file {
+                println!("file name:  always {f}");
+            }
+            println!("fields:");
+            for (name, s) in &r.fields {
+                let mut bits = Vec::new();
+                if let Some(f) = &s.format {
+                    bits.push(f.clone());
+                }
+                if let Some(v) = &s.values {
+                    bits.push(format!("one of {}", v.join("|")));
+                }
+                if let Some(p) = &s.pattern {
+                    bits.push(format!("matches {p}"));
+                }
+                let desc = s.description.as_deref().map(|d| format!("  {d}")).unwrap_or_default();
+                println!("  {name:<14} {}{desc}", bits.join(", "));
+            }
+            if !r.kinds.is_empty() {
+                println!("kinds:");
+                for (k, kd) in &r.kinds {
+                    println!("  {k:<14} {}", kd.description.clone().unwrap_or_default());
+                }
+            }
+        }
+    }
+    Ok(())
+}

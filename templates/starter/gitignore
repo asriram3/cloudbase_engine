@@ -1,0 +1,9 @@
+# Private to each machine: never commit these.
+/config.local.yaml
+/.env
+/secrets/
+
+# Obsidian's per-machine state
+.obsidian/workspace*.json
+.trash/
+.DS_Store

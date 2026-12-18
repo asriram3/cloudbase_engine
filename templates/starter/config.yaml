@@ -1,0 +1,13 @@
+# This base's settings, shared by every machine. Committed to git: never put secrets here.
+# Per-machine settings go in config.local.yaml (git-ignored). See `cb help config`.
+
+version: 1
+engine: ">=0.1, <0.2"
+
+paths:
+  data: ./data
+  agents: ./agents
+  fleet: ./fleet
+
+sensitivity:
+  default: personal

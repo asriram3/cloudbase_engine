@@ -1,0 +1,39 @@
+# Settings
+
+Settings come in layers. Each one overrides the ones before it:
+
+1. **engine defaults**, built into `cb`
+2. **`config.yaml`**: the base's settings, shared by every machine and committed. Never secrets.
+3. **`config.local.yaml`**: this machine only, git-ignored. `cb setup` writes it.
+4. **`CLOUDBASE_*` environment variables**: a double underscore separates levels, so
+   `CLOUDBASE_WORK__LEASE=5m` sets `work.lease`. (`CLOUDBASE_DIR` chooses the base instead.)
+5. **`--set key=value` flags**, for one run: `cb --set work.lease=5m config get work.lease`
+
+Maps merge key by key; anything else is replaced whole.
+
+## Commands
+
+- `cb config get <key>` prints one merged setting (`--json`, and `--source` to say which layer set it).
+  `cb config get` with no key prints them all. Agents and scripts read settings this way.
+- `cb config check` validates every layer against the engine's schema. Unknown keys warn; wrong types are
+  errors. It also checks the base's `engine` range: while the engine is 0.x, a version outside it only warns.
+
+## Keys
+
+| Key | Where | Meaning |
+|---|---|---|
+| `version` | config.yaml | Layout version of the base. This engine supports 1. |
+| `engine` | config.yaml | Engine versions the base works with, e.g. `">=0.1, <0.2"`. |
+| `paths.data`, `paths.agents`, `paths.fleet` | either | Folders inside the base. |
+| `hub.url` | either | The hub's address on the private network. |
+| `work.lease`, `work.heartbeat` | either | Durations such as `10m`, `2m`. |
+| `budgets.reserve` | either | A percentage such as `20%`. |
+| `chat.adapter`, `chat.server` | either | The chat the base talks through. |
+| `sensitivity.default` | either | `open`, `personal` or `private`. |
+| `apps.<name>` | either | Each app's own settings. |
+| `lint.exclude`, `lint.not_entries` | either | What `cb lint` skips. |
+| `node` | config.local.yaml | This machine's node, matching `fleet/nodes/<node>.md`. |
+| `repos.root`, `repos.paths` | config.local.yaml | Where repos are cloned on this machine. |
+| `runner.enabled`, `runner.runtimes` | config.local.yaml | Whether this machine runs agents, and which. |
+
+Secrets never go in settings: they live in `secrets/` and `.env`, which are git-ignored.
