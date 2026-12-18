@@ -23,9 +23,12 @@ Maps merge key by key; anything else is replaced whole.
 | Key | Where | Meaning |
 |---|---|---|
 | `version` | config.yaml | Layout version of the base. This engine supports 1. |
-| `engine` | config.yaml | Engine versions the base works with, e.g. `">=0.1, <0.2"`. |
+| `engine` | config.yaml | Engine versions the base works with, e.g. `">=0.2, <0.3"`. |
 | `paths.data`, `paths.agents`, `paths.fleet` | either | Folders inside the base. |
 | `hub.url` | either | The hub's address on the private network. |
+| `hub.listen` | either | Where `cb serve` listens (`host:port`); a private address only. |
+| `hub.database` | either | The Postgres URL for `cb serve` and `cb hub`. |
+| `hub.token_file` | config.local.yaml | This machine's hub token, relative to the base (default `secrets/hub-token`). See `cb help hub`. |
 | `work.lease`, `work.heartbeat` | either | Durations such as `10m`, `2m`. |
 | `budgets.reserve` | either | A percentage such as `20%`. |
 | `chat.adapter`, `chat.server` | either | The chat the base talks through. |

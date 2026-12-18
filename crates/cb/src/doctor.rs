@@ -84,6 +84,8 @@ pub fn run(base: &Path, found_by: FoundBy, sets: &[String]) -> bool {
         None => d.say(Status::Fail, "git is not installed"),
     }
 
+    hub_checks(&mut d, &cfg);
+
     println!("\nSecrets");
     if is_git_repo(base) {
         for (p, _) in PRIVATE_PATHS {
@@ -134,4 +136,64 @@ pub fn run(base: &Path, found_by: FoundBy, sets: &[String]) -> bool {
         Status::Fail => println!("Something needs fixing: see FAIL above."),
     }
     d.worst != Status::Fail
+}
+
+/// The hub is optional until a base uses one: problems here warn, never fail.
+fn hub_checks(d: &mut Doctor, cfg: &Config) {
+    use crate::hub::client;
+    println!("\nHub");
+    let url = cfg.get_str("hub.url").unwrap_or_else(|| crate::hub::DEFAULT_URL.into());
+    let token = match client::find_token(cfg) {
+        Ok(t) => {
+            let file = cfg.get_str("hub.token_file").unwrap_or_else(|| client::DEFAULT_TOKEN_FILE.into());
+            let path = config::resolve_path(&cfg.base, &file);
+            if std::env::var(crate::hub::TOKEN_ENV).is_ok_and(|v| !v.trim().is_empty()) {
+                d.say(Status::Ok, &format!("hub token from {}", crate::hub::TOKEN_ENV));
+            } else if util::mode(&path).is_some_and(|m| m & 0o077 != 0) {
+                d.say(Status::Warn, &format!("{file} can be read by others; run `chmod 600 {file}` or `cb setup`"));
+            } else {
+                d.say(Status::Ok, &format!("hub token in {file}"));
+            }
+            Some(t)
+        }
+        Err(_) => {
+            d.say(Status::Warn, "no hub token yet; an admin issues one with `cb hub token issue` (see `cb help hub`)");
+            None
+        }
+    };
+    let Some(token) = token else { return };
+    let c = client::Client::new(url.trim_end_matches('/').to_string(), token);
+    match c.get("/v1/health", &[]) {
+        Ok(v) if v.get("ok").and_then(|o| o.as_bool()) == Some(true) => {
+            d.say(Status::Ok, &format!("hub at {url} is up (cb {})", v.get("version").and_then(|x| x.as_str()).unwrap_or("?")))
+        }
+        Ok(_) => d.say(Status::Warn, &format!("hub at {url} answers but its database is down")),
+        Err(e) => {
+            d.say(Status::Warn, &format!("{e:#}"));
+            return;
+        }
+    }
+    match c.get("/v1/whoami", &[]) {
+        Ok(v) => d.say(
+            Status::Ok,
+            &format!(
+                "token belongs to {}:{}",
+                v.get("kind").and_then(|x| x.as_str()).unwrap_or("?"),
+                v.get("id").and_then(|x| x.as_str()).unwrap_or("?")
+            ),
+        ),
+        Err(e) => d.say(Status::Warn, &format!("{e:#}")),
+    }
+    if let Some(s) = client::load_session(cfg) {
+        let roster = c.get("/v1/roster", &[]).unwrap_or_default();
+        let live = roster
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r.get("session").and_then(|x| x.as_str()) == Some(s.session.as_str())));
+        match live {
+            true => d.say(Status::Ok, &format!("session {} as {} is live", s.session, s.instance)),
+            false => {
+                d.say(Status::Warn, &format!("{} names session {}, which has ended; `cb leave` clears it", client::SESSION_FILE, s.session))
+            }
+        }
+    }
 }

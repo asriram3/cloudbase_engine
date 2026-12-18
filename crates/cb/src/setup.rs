@@ -16,7 +16,8 @@ pub struct Options {
 }
 
 /// Paths that must never be committed, and the .gitignore line that covers each.
-pub const PRIVATE_PATHS: &[(&str, &str)] = &[(LOCAL_CONFIG, "/config.local.yaml"), (".env", "/.env"), ("secrets/", "/secrets/")];
+pub const PRIVATE_PATHS: &[(&str, &str)] =
+    &[(LOCAL_CONFIG, "/config.local.yaml"), (".env", "/.env"), ("secrets/", "/secrets/"), (".cb/", "/.cb/")];
 
 struct Steps {
     dry_run: bool,
@@ -121,6 +122,20 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
             util::set_mode(&secrets, 0o700)?;
         }
     }
+    let token = base.join(crate::hub::client::DEFAULT_TOKEN_FILE);
+    if token.exists() {
+        s.kept("secrets/hub-token exists");
+        if util::mode(&token).is_some_and(|m| m & 0o077 != 0) {
+            s.doing("restrict secrets/hub-token to its owner (mode 600)");
+            if !opts.dry_run {
+                util::set_mode(&token, 0o600)?;
+            }
+        }
+    } else {
+        let node = node.clone().unwrap_or_else(|| "<node>".into());
+        println!("  - no secrets/hub-token: on the hub, an admin runs `cb hub token issue --node {node}`;");
+        println!("    save what it prints to secrets/hub-token here (mode 600). See `cb help hub`.");
+    }
     let env = base.join(".env");
     let example = base.join(".env.example");
     if env.exists() {
@@ -139,7 +154,7 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
     if is_git_repo(base) {
         let missing: Vec<&str> = PRIVATE_PATHS.iter().filter(|(p, _)| !git_ignores(base, p)).map(|(_, line)| *line).collect();
         if missing.is_empty() {
-            s.kept("config.local.yaml, .env and secrets/ are git-ignored");
+            s.kept("config.local.yaml, .env, secrets/ and .cb/ are git-ignored");
         } else {
             s.doing(&format!("add {} to .gitignore", missing.join(", ")));
             if !opts.dry_run {

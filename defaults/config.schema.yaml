@@ -11,7 +11,7 @@ version:
 engine:
   type: version-range
   where: shared
-  description: The engine versions this base works with, e.g. ">=0.1, <0.2".
+  description: The engine versions this base works with, e.g. ">=0.2, <0.3".
 paths:
   type: map
   description: Folders inside the base, relative to it.
@@ -23,6 +23,9 @@ hub:
   type: map
   keys:
     url: { type: url, description: The hub's address on the private network. }
+    listen: { type: string, description: "Where cb serve listens, host:port; private addresses only." }
+    database: { type: url, description: The Postgres URL cb serve uses. }
+    token_file: { type: path, description: This machine's hub token file, relative to the base. }
 work:
   type: map
   keys:

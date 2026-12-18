@@ -11,13 +11,21 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+axum = "0.8"
+chrono = { version = "0.4.46", default-features = false, features = ["serde", "clock", "std"] }
 clap = { version = "4", features = ["derive"] }
+hex = "0.4.3"
 include_dir = "0.7"
+rand = "0.9"
 regex = "1"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+sha2 = "0.11.3"
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "migrate", "json", "chrono", "macros"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "signal", "time", "net"] }
+ureq = { version = "3", default-features = false, features = ["json"] }
 walkdir = "2"
 
 [dev-dependencies]

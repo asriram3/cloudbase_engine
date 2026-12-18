@@ -46,27 +46,52 @@ impl Config {
     }
 
     pub fn load_with_env(base: &Path, sets: &[String], env: Vec<(String, String)>) -> Result<Config> {
+        Self::build(Some(base), sets, env)
+    }
+
+    /// Engine defaults, CLOUDBASE_* variables and --set flags only: for machines that reach the hub
+    /// without a base (and for `cb serve` run by a system user that cannot read one).
+    pub fn without_base(sets: &[String]) -> Result<Config> {
+        Self::build(None, sets, std::env::vars().collect())
+    }
+
+    /// The base's settings when a base is found, otherwise [`Config::without_base`].
+    pub fn load_or_defaults(flag: Option<&Path>, sets: &[String]) -> Result<Config> {
+        match crate::base::find(flag) {
+            Ok((base, _)) => Self::load(&base, sets),
+            Err(e) if flag.is_some() || std::env::var_os("CLOUDBASE_DIR").is_some_and(|v| !v.is_empty()) => Err(e),
+            Err(_) => Self::without_base(sets),
+        }
+    }
+
+    pub fn has_base(&self) -> bool {
+        self.layers.iter().any(|l| l.place == Place::Shared)
+    }
+
+    fn build(base: Option<&Path>, sets: &[String], env: Vec<(String, String)>) -> Result<Config> {
         let mut layers = Vec::new();
         let mut load_findings = Vec::new();
 
         let defaults: Value = serde_yaml::from_str(default_text("config.yaml")).context("engine defaults do not parse")?;
         layers.push(Layer { name: "engine defaults".into(), place: Place::Defaults, value: defaults });
 
-        let shared_path = base.join(CONFIG);
-        let text = std::fs::read_to_string(&shared_path).with_context(|| format!("cannot read {}", shared_path.display()))?;
-        let shared = parse_mapping(&text).with_context(|| format!("{CONFIG} does not parse"))?;
-        layers.push(Layer { name: CONFIG.into(), place: Place::Shared, value: shared });
+        if let Some(base) = base {
+            let shared_path = base.join(CONFIG);
+            let text = std::fs::read_to_string(&shared_path).with_context(|| format!("cannot read {}", shared_path.display()))?;
+            let shared = parse_mapping(&text).with_context(|| format!("{CONFIG} does not parse"))?;
+            layers.push(Layer { name: CONFIG.into(), place: Place::Shared, value: shared });
 
-        let local_path = base.join(LOCAL_CONFIG);
-        if local_path.exists() {
-            let text = std::fs::read_to_string(&local_path).with_context(|| format!("cannot read {}", local_path.display()))?;
-            match parse_mapping(&text) {
-                Ok(v) => layers.push(Layer { name: LOCAL_CONFIG.into(), place: Place::Local, value: v }),
-                Err(e) => load_findings.push(Finding::error(
-                    "config-parse",
-                    Some(LOCAL_CONFIG),
-                    format!("does not parse, so it was ignored: {e}"),
-                )),
+            let local_path = base.join(LOCAL_CONFIG);
+            if local_path.exists() {
+                let text = std::fs::read_to_string(&local_path).with_context(|| format!("cannot read {}", local_path.display()))?;
+                match parse_mapping(&text) {
+                    Ok(v) => layers.push(Layer { name: LOCAL_CONFIG.into(), place: Place::Local, value: v }),
+                    Err(e) => load_findings.push(Finding::error(
+                        "config-parse",
+                        Some(LOCAL_CONFIG),
+                        format!("does not parse, so it was ignored: {e}"),
+                    )),
+                }
             }
         }
 
@@ -99,7 +124,11 @@ impl Config {
         for layer in &layers {
             merge(&mut merged, &layer.value);
         }
-        Ok(Config { base: base.to_path_buf(), layers, merged, load_findings })
+        let base = match base {
+            Some(b) => b.to_path_buf(),
+            None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
+        Ok(Config { base, layers, merged, load_findings })
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {

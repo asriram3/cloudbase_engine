@@ -30,7 +30,7 @@ fn entry(id: &str, ty: &str, extra: &str) -> String {
 
 fn base() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
-    write(d.path(), "config.yaml", "version: 1\nengine: \">=0.1, <0.2\"\n");
+    write(d.path(), "config.yaml", "version: 1\nengine: \">=0.2, <0.3\"\n");
     d
 }
 
@@ -82,7 +82,7 @@ fn finds_the_base_upward_by_env_and_by_flag() {
 #[test]
 fn settings_merge_in_order() {
     let b = base();
-    write(b.path(), "config.yaml", "version: 1\nengine: \">=0.1, <0.2\"\nwork:\n  lease: 5m\n");
+    write(b.path(), "config.yaml", "version: 1\nengine: \">=0.2, <0.3\"\nwork:\n  lease: 5m\n");
     write(b.path(), "config.local.yaml", "node: box\nwork:\n  heartbeat: 1m\n");
     let get = |args: &[&str], env: Option<(&str, &str)>| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_cb"));
@@ -109,7 +109,7 @@ fn config_check_reports_unknown_bad_and_misplaced_keys() {
     write(
         b.path(),
         "config.yaml",
-        "version: 1\nengine: \">=0.1, <0.2\"\nnode: box\nwork:\n  lease: soon\n  colour: blue\nhub:\n  url: http://hub:7400\n",
+        "version: 1\nengine: \">=0.2, <0.3\"\nnode: box\nwork:\n  lease: soon\n  colour: blue\nhub:\n  url: http://hub:7400\n",
     );
     let o = cb(b.path(), &["config", "check"]);
     let t = text(&o);

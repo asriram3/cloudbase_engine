@@ -6,6 +6,7 @@ mod doctor;
 mod embedded;
 mod entries;
 mod help;
+mod hub;
 mod init;
 mod lint;
 mod report;
@@ -79,6 +80,56 @@ enum Command {
     Doctor,
     /// Read the engine's docs: cb help, or cb help <topic>.
     Help { topic: Option<String> },
+
+    /// Run the hub: the HTTP API over the live database.
+    Serve {
+        /// Address to listen on; otherwise hub.listen (default 127.0.0.1:7400).
+        #[arg(long)]
+        listen: Option<String>,
+    },
+    /// Hub admin, straight on the database: migrate, status, users, nodes, tokens.
+    Hub {
+        #[command(subcommand)]
+        action: hub::admin::HubCmd,
+    },
+    /// Start a session: take a slot in the roster for a role.
+    Join(hub::commands::JoinArgs),
+    /// End this session; its held work goes back to the queue.
+    Leave,
+    /// Renew this session's lease and see waiting messages.
+    Heartbeat,
+    /// Show who your token is and the current session.
+    Whoami {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the roster's slots and who holds them, or add one.
+    Roster {
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<hub::commands::RosterCmd>,
+    },
+    /// Queue, claim and finish work.
+    Work {
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: hub::commands::WorkCmd,
+    },
+    /// Record what happened as an event.
+    Log(hub::commands::LogArgs),
+    /// Send and read messages between slots, roles and tasks.
+    Msg {
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: hub::commands::MsgCmd,
+    },
+    /// Read the hub's event record.
+    Events(hub::commands::EventsArgs),
+    /// Serve the hub's operations to an agent over MCP (stdin/stdout).
+    Mcp,
 }
 
 #[derive(Subcommand)]
@@ -179,11 +230,47 @@ fn run(cli: Cli) -> Result<ExitCode> {
             setup::run(&base, &cli.sets, &setup::Options { node, repos_root, dry_run })?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Serve { listen } => {
+            let cfg = config::Config::load_or_defaults(cli.base.as_deref(), &cli.sets)?;
+            let mut settings = hub::HubSettings::from_config(&cfg)?;
+            if let Some(l) = listen {
+                settings.listen = l;
+            }
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+            rt.block_on(hub::serve::run(settings))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Hub { action } => {
+            let cfg = config::Config::load_or_defaults(cli.base.as_deref(), &cli.sets)?;
+            hub::admin::run(&hub::HubSettings::from_config(&cfg)?, action)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Join(a) => hub_cmd(&cli.base, &cli.sets, |c| hub::commands::join(c, a)),
+        Command::Leave => hub_cmd(&cli.base, &cli.sets, hub::commands::leave),
+        Command::Heartbeat => hub_cmd(&cli.base, &cli.sets, hub::commands::heartbeat),
+        Command::Whoami { json } => hub_cmd(&cli.base, &cli.sets, |c| hub::commands::whoami(c, json)),
+        Command::Roster { json, action } => hub_cmd(&cli.base, &cli.sets, |c| hub::commands::roster(c, action, json)),
+        Command::Work { json, action } => hub_cmd(&cli.base, &cli.sets, |c| hub::commands::work(c, action, json)),
+        Command::Log(a) => hub_cmd(&cli.base, &cli.sets, |c| hub::commands::log(c, a)),
+        Command::Msg { json, action } => hub_cmd(&cli.base, &cli.sets, |c| hub::commands::msg(c, action, json)),
+        Command::Events(a) => hub_cmd(&cli.base, &cli.sets, |c| hub::commands::events(c, a)),
+        Command::Mcp => {
+            let cfg = config::Config::load_or_defaults(cli.base.as_deref(), &cli.sets)?;
+            hub::mcp::run(cfg)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Doctor => {
             let (base, by) = base::find(cli.base.as_deref())?;
             Ok(ok(doctor::run(&base, by, &cli.sets)))
         }
     }
+}
+
+/// Hub client commands read the base's settings when there is a base, else engine defaults.
+fn hub_cmd(base: &Option<PathBuf>, sets: &[String], f: impl FnOnce(&config::Config) -> Result<()>) -> Result<ExitCode> {
+    let cfg = config::Config::load_or_defaults(base.as_deref(), sets)?;
+    f(&cfg)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn show_types(reg: &types::Registry, id: Option<&str>) -> Result<()> {

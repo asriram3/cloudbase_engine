@@ -7,3 +7,6 @@
 .obsidian/workspace*.json
 .trash/
 .DS_Store
+
+# Hub session of this checkout (cb join)
+/.cb/

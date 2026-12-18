@@ -1,0 +1,248 @@
+//! `cb mcp`: an MCP server on stdin/stdout for agents. Each tool forwards to the hub's HTTP API.
+//! While it holds a session it renews the lease in the background, so an idle agent keeps its slot.
+
+use super::client::{self, Client, SavedSession};
+use crate::config::Config;
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+use std::sync::{Arc, Mutex};
+
+const PROTOCOL: &str = "2025-06-18";
+
+fn tools() -> Value {
+    let obj = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required });
+    let none = obj(json!({}), &[]);
+    json!([
+        { "name": "whoami", "description": "Who this token belongs to and the current session.", "inputSchema": none },
+        { "name": "roster", "description": "List the roster: every slot, its role, node and who holds it.", "inputSchema": none },
+        { "name": "join", "description": "Start a session by taking a free slot of a role (or one exact slot). Needed before claiming work or reading the inbox.",
+          "inputSchema": obj(json!({
+              "role": { "type": "string", "description": "e.g. builder" },
+              "instance": { "type": "string", "description": "an exact slot id instead of a role" },
+              "runtime": { "type": "string", "description": "default claude-code" },
+              "node": { "type": "string", "description": "default: this machine's node" },
+              "new": { "type": "boolean", "description": "add a slot when none is free" } }), &[]) },
+        { "name": "leave", "description": "End the session; held work goes back to the queue.", "inputSchema": none },
+        { "name": "work_list", "description": "List work. status: open (default), all, queued, claimed, done, failed, cancelled.",
+          "inputSchema": obj(json!({ "status": { "type": "string" }, "role": { "type": "string" }, "mine": { "type": "boolean" } }), &[]) },
+        { "name": "work_add", "description": "Queue work for a role or one slot.",
+          "inputSchema": obj(json!({
+              "title": { "type": "string" }, "role": { "type": "string" }, "instance": { "type": "string" },
+              "id": { "type": "string", "description": "e.g. a ticket id such as base-23" },
+              "kind": { "type": "string", "enum": ["ticket", "task", "side-quest", "run"] },
+              "project": { "type": "string" }, "task": { "type": "string" }, "priority": { "type": "integer" } }), &["title"]) },
+        { "name": "work_next", "description": "Claim the best waiting work for this session's slot and role.", "inputSchema": none },
+        { "name": "work_claim", "description": "Claim one piece of work by id.", "inputSchema": obj(json!({ "id": { "type": "string" } }), &["id"]) },
+        { "name": "work_finish", "description": "Finish held work: done, failed, or release (back to the queue).",
+          "inputSchema": obj(json!({ "id": { "type": "string" }, "outcome": { "type": "string", "enum": ["done", "failed", "release"] }, "result": { "type": "string" } }), &["id", "outcome"]) },
+        { "name": "log", "description": "Record what happened as an event (defaults to the work this session holds).",
+          "inputSchema": obj(json!({ "text": { "type": "string" }, "kind": { "type": "string", "description": "log (default) or e.g. log.decision" }, "work": { "type": "string" }, "task": { "type": "string" }, "data": { "type": "object" } }), &["text"]) },
+        { "name": "msg_send", "description": "Message a slot (instance:<id>), any live instance of a role (role:<role>) or a task (task:<id>).",
+          "inputSchema": obj(json!({ "to": { "type": "string" }, "body": { "type": "string" }, "work": { "type": "string" } }), &["to", "body"]) },
+        { "name": "inbox", "description": "Read waiting messages for this session's slot, role and held work.",
+          "inputSchema": obj(json!({ "peek": { "type": "boolean", "description": "look without marking read" } }), &[]) },
+        { "name": "events", "description": "Recent events. kind: e.g. log or work.* for a family.",
+          "inputSchema": obj(json!({ "kind": { "type": "string" }, "work": { "type": "string" }, "task": { "type": "string" }, "since": { "type": "integer" }, "limit": { "type": "integer" } }), &[]) }
+    ])
+}
+
+struct State {
+    cfg: Config,
+    client: Client,
+    session: Arc<Mutex<Option<String>>>,
+}
+
+impl State {
+    fn sid(&self) -> Result<String> {
+        if let Some(s) = self.session.lock().unwrap().clone() {
+            return Ok(s);
+        }
+        client::need_session(&self.cfg)
+    }
+
+    fn call(&self, name: &str, a: &Value) -> Result<Value> {
+        let c = &self.client;
+        let str_arg = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
+        Ok(match name {
+            "whoami" => {
+                json!({ "actor": c.get("/v1/whoami", &[])?, "session": self.session.lock().unwrap().clone().or_else(|| client::current_session(&self.cfg)) })
+            }
+            "roster" => c.get("/v1/roster", &[])?,
+            "join" => {
+                let node = str_arg("node").or_else(|| self.cfg.get_str("node"));
+                let v = c.post(
+                    "/v1/sessions",
+                    &json!({
+                        "role": str_arg("role"), "instance": str_arg("instance"),
+                        "runtime": str_arg("runtime").unwrap_or_else(|| "claude-code".into()), "node": node,
+                        "client": format!("cb {} mcp", env!("CARGO_PKG_VERSION")),
+                        "create": a.get("new").and_then(Value::as_bool).unwrap_or(false),
+                    }),
+                )?;
+                let sid = v["session"].as_str().unwrap_or_default().to_string();
+                *self.session.lock().unwrap() = Some(sid.clone());
+                if self.cfg.has_base() && client::load_session(&self.cfg).is_none() {
+                    let saved = SavedSession {
+                        session: sid,
+                        instance: v["instance"].as_str().unwrap_or_default().into(),
+                        role: v["role"].as_str().unwrap_or_default().into(),
+                        hub: c.url.clone(),
+                    };
+                    let _ = client::save_session(&self.cfg, &saved);
+                }
+                v
+            }
+            "leave" => {
+                let sid = self.sid()?;
+                let v = c.delete(&format!("/v1/sessions/{sid}"))?;
+                *self.session.lock().unwrap() = None;
+                if client::load_session(&self.cfg).is_some_and(|s| s.session == sid) {
+                    client::forget_session(&self.cfg);
+                }
+                v
+            }
+            "work_list" => {
+                let mut q = Vec::new();
+                for k in ["status", "role"] {
+                    if let Some(v) = str_arg(k) {
+                        q.push((k, v));
+                    }
+                }
+                if a.get("mine").and_then(Value::as_bool) == Some(true) {
+                    q.push(("session", self.sid()?));
+                }
+                c.get("/v1/work", &q)?
+            }
+            "work_add" => c.post("/v1/work", a)?,
+            "work_next" => c.post("/v1/work/next", &json!({ "session": self.sid()? }))?,
+            "work_claim" => c.post(&format!("/v1/work/{}/claim", str_arg("id").unwrap_or_default()), &json!({ "session": self.sid()? }))?,
+            "work_finish" => c.post(
+                &format!("/v1/work/{}/finish", str_arg("id").unwrap_or_default()),
+                &json!({ "session": self.sid()?, "outcome": str_arg("outcome"), "result": str_arg("result") }),
+            )?,
+            "log" => c.post(
+                "/v1/events",
+                &json!({ "kind": str_arg("kind"), "text": str_arg("text"), "work": str_arg("work"), "task": str_arg("task"),
+                         "data": a.get("data"), "session": self.sid().ok() }),
+            )?,
+            "msg_send" => c.post(
+                "/v1/messages",
+                &json!({ "to": str_arg("to"), "body": str_arg("body"), "work": str_arg("work"), "session": self.sid().ok() }),
+            )?,
+            "inbox" => {
+                let mut q = vec![("session", self.sid()?)];
+                if a.get("peek").and_then(Value::as_bool) == Some(true) {
+                    q.push(("peek", "true".into()));
+                }
+                c.get("/v1/inbox", &q)?
+            }
+            "events" => {
+                let mut q = Vec::new();
+                for k in ["kind", "work", "task"] {
+                    if let Some(v) = str_arg(k) {
+                        q.push((k, v));
+                    }
+                }
+                for k in ["since", "limit"] {
+                    if let Some(v) = a.get(k).and_then(Value::as_i64) {
+                        q.push((k, v.to_string()));
+                    }
+                }
+                c.get("/v1/events", &q)?
+            }
+            other => anyhow::bail!("unknown tool {other}"),
+        })
+    }
+}
+
+fn reply(out: &mut impl Write, id: &Value, result: Value) -> Result<()> {
+    writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": id, "result": result }))?;
+    out.flush()?;
+    Ok(())
+}
+
+fn reply_error(out: &mut impl Write, id: &Value, code: i64, message: &str) -> Result<()> {
+    writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }))?;
+    out.flush()?;
+    Ok(())
+}
+
+pub fn run(cfg: Config) -> Result<()> {
+    let client = Client::from_config(&cfg)?;
+    let heartbeat = super::parse_duration(&cfg.get_str("work.heartbeat").unwrap_or_else(|| "2m".into()))?;
+    let state = State { client, cfg, session: Arc::new(Mutex::new(None)) };
+
+    // Keep the lease of a session this server started alive.
+    {
+        let session = state.session.clone();
+        let hb = Client::from_config(&state.cfg)?;
+        let every = std::time::Duration::from_secs(heartbeat.num_seconds().max(5) as u64);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(every);
+            let sid = session.lock().unwrap().clone();
+            if let Some(sid) = sid {
+                if let Err(e) = hb.post(&format!("/v1/sessions/{sid}/heartbeat"), &json!({})) {
+                    eprintln!("cb mcp: heartbeat failed: {e:#}");
+                    if client::status_of(&e) == Some(410) {
+                        *session.lock().unwrap() = None;
+                    }
+                }
+            }
+        });
+    }
+
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let msg: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                reply_error(&mut out, &Value::Null, -32700, &format!("parse error: {e}"))?;
+                continue;
+            }
+        };
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let Some(id) = id else { continue }; // a notification, e.g. notifications/initialized
+        match method {
+            "initialize" => {
+                let asked = msg.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL).to_string();
+                reply(
+                    &mut out,
+                    &id,
+                    json!({
+                        "protocolVersion": asked,
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "cloudbase", "version": env!("CARGO_PKG_VERSION") },
+                        "instructions": "Cloudbase hub: join a slot for your role, claim work with work_next, log progress, finish it, and check your inbox.",
+                    }),
+                )?;
+            }
+            "ping" => reply(&mut out, &id, json!({}))?,
+            "tools/list" => reply(&mut out, &id, json!({ "tools": tools() }))?,
+            "tools/call" => {
+                let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
+                let args = msg.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
+                let (text, is_error) = match state.call(name, &args) {
+                    Ok(v) => (serde_json::to_string_pretty(&v)?, false),
+                    Err(e) => (format!("{e:#}"), true),
+                };
+                reply(&mut out, &id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))?;
+            }
+            other => reply_error(&mut out, &id, -32601, &format!("method not found: {other}"))?,
+        }
+    }
+    // stdin closed: end a session this server started, so its slot frees at once.
+    if let Some(sid) = state.session.lock().unwrap().clone() {
+        let _ = state.client.delete(&format!("/v1/sessions/{sid}"));
+        if client::load_session(&state.cfg).is_some_and(|s| s.session == sid) {
+            client::forget_session(&state.cfg);
+        }
+    }
+    Ok(())
+}

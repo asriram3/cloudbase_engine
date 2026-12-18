@@ -6,8 +6,9 @@ that lets agents on many nodes (servers, laptops, phones, microcontrollers) find
 The engine holds **no personal data**. It runs against a separate, private "base" folder that holds the actual
 projects, tasks, agents, wiki and config, and finds it through that base's `config.yaml`.
 
-Status: 0.1, the skeleton. `cb` finds a base, merges its settings, reads its entries and types and checks them.
-The hub, runners and agents come next.
+Status: 0.2, the hub core. `cb` finds a base, merges its settings, reads its entries and types and checks them,
+and `cb serve` runs the hub: users, nodes, tokens, the roster, sessions with leases, work queues, events and
+messages in Postgres, reached through an HTTP API, the `cb` commands and `cb mcp`. Runners and agents come next.
 
 ## Build and run
 
@@ -17,10 +18,19 @@ The hub, runners and agents come next.
     cb setup                       # prepare this machine for a base
     cb lint                        # check every entry against its type
     cb doctor                      # check this machine and its base
+    cb serve                       # run the hub (see cb help hub)
+    cb join --role builder         # take a slot; then cb work next, cb log, cb work done
 
 ## Layout
 
 - `crates/cb/`: the `cb` program (Rust).
 - `defaults/`: engine defaults built into `cb`: settings, the settings schema, and the default types.
 - `templates/starter/`: the generic base `cb init` creates.
+- `crates/cb/migrations/`: the hub's database schema, applied by `cb hub migrate`.
+- `deploy/systemd/`: service units, such as `cb-serve.service`.
 - `docs/`: one page per feature, shown by `cb help <topic>`.
+
+## Tests
+
+    cargo test                     # the hub test needs Postgres's server programs (initdb, pg_ctl);
+                                   # it is skipped without them, or point CB_TEST_PG_BIN at their folder

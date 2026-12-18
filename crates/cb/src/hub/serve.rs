@@ -1,0 +1,247 @@
+//! `cb serve`: the hub's HTTP API. JSON in and out, a bearer token on every call but /v1/health.
+
+use super::store::{Actor, EventFilter, HubError, NewEvent, NewMessage, NewWork, StartSession, Store, WorkFilter};
+use super::HubSettings;
+use anyhow::{bail, Context, Result};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+impl IntoResponse for HubError {
+    fn into_response(self) -> Response {
+        let status = match &self {
+            HubError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            HubError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            HubError::Forbidden(_) => StatusCode::FORBIDDEN,
+            HubError::NotFound(_) => StatusCode::NOT_FOUND,
+            HubError::Conflict(_) => StatusCode::CONFLICT,
+            HubError::Gone(_) => StatusCode::GONE,
+            HubError::Internal(e) => {
+                eprintln!("cb serve: {e:#}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        let msg = match &self {
+            HubError::Internal(_) => "internal error; see the hub's log".to_string(),
+            other => other.to_string(),
+        };
+        (status, Json(json!({ "error": msg }))).into_response()
+    }
+}
+
+type R = Result<Json<Value>, HubError>;
+
+fn ok<T: serde::Serialize>(v: T) -> R {
+    serde_json::to_value(v).map(Json).map_err(|e| HubError::Internal(e.into()))
+}
+
+async fn auth(store: &Store, headers: &HeaderMap) -> Result<Actor, HubError> {
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| HubError::Unauthorized("send a token: Authorization: Bearer <token>".into()))?;
+    store.authenticate(token.trim()).await
+}
+
+/// Refuses to start against a database whose schema is behind this engine.
+pub async fn pending_migrations(store: &Store) -> Result<Vec<i64>> {
+    let exists: (bool,) = sqlx::query_as("select to_regclass('_sqlx_migrations') is not null").fetch_one(&store.pool).await?;
+    let applied: Vec<i64> = if exists.0 {
+        sqlx::query_as::<_, (i64,)>("select version from _sqlx_migrations where success")
+            .fetch_all(&store.pool)
+            .await?
+            .into_iter()
+            .map(|r| r.0)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(super::MIGRATOR.iter().map(|m| m.version).filter(|v| !applied.contains(v)).collect())
+}
+
+pub fn router(store: Store) -> Router {
+    Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/whoami", get(whoami))
+        .route("/v1/roster", get(roster).post(roster_add))
+        .route("/v1/sessions", post(session_start))
+        .route("/v1/sessions/{id}/heartbeat", post(session_heartbeat))
+        .route("/v1/sessions/{id}", axum::routing::delete(session_end))
+        .route("/v1/work", get(work_list).post(work_add))
+        .route("/v1/work/next", post(work_next))
+        .route("/v1/work/{id}", get(work_get))
+        .route("/v1/work/{id}/claim", post(work_claim))
+        .route("/v1/work/{id}/finish", post(work_finish))
+        .route("/v1/work/{id}/cancel", post(work_cancel))
+        .route("/v1/events", get(events_list).post(events_add))
+        .route("/v1/messages", post(message_send))
+        .route("/v1/inbox", get(inbox))
+        .with_state(store)
+}
+
+pub async fn run(settings: HubSettings) -> Result<()> {
+    let pool = super::connect(&settings.database).await?;
+    let store = Store::new(pool, settings.lease, settings.heartbeat);
+    let pending = pending_migrations(&store).await?;
+    if !pending.is_empty() {
+        bail!("the database is missing {} migration(s) ({pending:?}); run `cb hub migrate` first", pending.len());
+    }
+    let listener =
+        tokio::net::TcpListener::bind(&settings.listen).await.with_context(|| format!("cannot listen on {}", settings.listen))?;
+    eprintln!("cb serve {}: listening on {}, lease {}s", env!("CARGO_PKG_VERSION"), listener.local_addr()?, settings.lease.num_seconds());
+
+    let sweeper = store.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            match sweeper.sweep().await {
+                Ok(l) if !l.is_empty() => eprintln!("cb serve: lease lapsed for {}", l.join(", ")),
+                Ok(_) => {}
+                Err(e) => eprintln!("cb serve: sweep failed: {e}"),
+            }
+        }
+    });
+
+    axum::serve(listener, router(store)).with_graceful_shutdown(shutdown()).await?;
+    eprintln!("cb serve: stopped");
+    Ok(())
+}
+
+async fn shutdown() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
+// ---- handlers ----
+
+async fn health(State(s): State<Store>) -> R {
+    let db = sqlx::query("select 1").execute(&s.pool).await.is_ok();
+    ok(json!({ "ok": db, "version": env!("CARGO_PKG_VERSION"), "database": if db { "up" } else { "down" } }))
+}
+
+async fn whoami(State(s): State<Store>, h: HeaderMap) -> R {
+    ok(auth(&s, &h).await?)
+}
+
+async fn roster(State(s): State<Store>, h: HeaderMap) -> R {
+    auth(&s, &h).await?;
+    ok(s.roster().await?)
+}
+
+#[derive(Deserialize)]
+struct RosterAdd {
+    role: String,
+    runtime: String,
+    node: String,
+    id: Option<String>,
+}
+
+async fn roster_add(State(s): State<Store>, h: HeaderMap, Json(b): Json<RosterAdd>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.add_instance(&a, &b.role, &b.runtime, &b.node, b.id.as_deref()).await?)
+}
+
+async fn session_start(State(s): State<Store>, h: HeaderMap, Json(b): Json<StartSession>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.start_session(&a, b).await?)
+}
+
+async fn session_heartbeat(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.heartbeat(&a, &id).await?)
+}
+
+async fn session_end(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.end_session(&a, &id).await?)
+}
+
+async fn work_list(State(s): State<Store>, h: HeaderMap, Query(f): Query<WorkFilter>) -> R {
+    auth(&s, &h).await?;
+    ok(s.list_work(f).await?)
+}
+
+async fn work_add(State(s): State<Store>, h: HeaderMap, Json(b): Json<NewWork>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.add_work(&a, b).await?)
+}
+
+async fn work_get(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R {
+    auth(&s, &h).await?;
+    ok(s.get_work(&id).await?)
+}
+
+#[derive(Deserialize)]
+struct BySession {
+    session: String,
+}
+
+async fn work_next(State(s): State<Store>, h: HeaderMap, Json(b): Json<BySession>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(json!({ "work": s.next_work(&a, &b.session).await? }))
+}
+
+async fn work_claim(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>, Json(b): Json<BySession>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.claim_work(&a, &b.session, &id).await?)
+}
+
+#[derive(Deserialize)]
+struct Finish {
+    session: String,
+    outcome: String,
+    result: Option<String>,
+}
+
+async fn work_finish(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>, Json(b): Json<Finish>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.finish_work(&a, &b.session, &id, &b.outcome, b.result).await?)
+}
+
+async fn work_cancel(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.cancel_work(&a, &id).await?)
+}
+
+async fn events_list(State(s): State<Store>, h: HeaderMap, Query(f): Query<EventFilter>) -> R {
+    auth(&s, &h).await?;
+    ok(s.events(f).await?)
+}
+
+async fn events_add(State(s): State<Store>, h: HeaderMap, Json(b): Json<NewEvent>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.record(&a, b).await?)
+}
+
+async fn message_send(State(s): State<Store>, h: HeaderMap, Json(b): Json<NewMessage>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.send(&a, b).await?)
+}
+
+#[derive(Deserialize)]
+struct InboxQuery {
+    session: String,
+    #[serde(default)]
+    peek: bool,
+}
+
+async fn inbox(State(s): State<Store>, h: HeaderMap, Query(q): Query<InboxQuery>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.inbox(&a, &q.session, q.peek).await?)
+}
