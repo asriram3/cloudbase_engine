@@ -6,9 +6,11 @@ that lets agents on many nodes (servers, laptops, phones, microcontrollers) find
 The engine holds **no personal data**. It runs against a separate, private "base" folder that holds the actual
 projects, tasks, agents, wiki and config, and finds it through that base's `config.yaml`.
 
-Status: 0.2, the hub core. `cb` finds a base, merges its settings, reads its entries and types and checks them,
+Status: 0.3, the hub core and the runner. `cb` finds a base, merges its settings, reads its entries and types and checks them,
 and `cb serve` runs the hub: users, nodes, tokens, the roster, sessions with leases, work queues, events and
-messages in Postgres, reached through an HTTP API, the `cb` commands and `cb mcp`. Runners and agents come next.
+messages in Postgres, with clearance on what each caller may see and live events streamed from Postgres `LISTEN`/`NOTIFY`,
+reached through an HTTP API, the `cb` commands and `cb mcp`. `cb task log` writes a task's `log.md` from its events, and
+`cb runner` starts a headless agent (`claude -p`) in a fresh worktree for queued work. Chat and Hermes adapters come next.
 
 ## Build and run
 
