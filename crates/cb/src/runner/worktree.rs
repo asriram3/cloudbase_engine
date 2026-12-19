@@ -122,6 +122,7 @@ mod tests {
             created_by: "user:alex".into(),
             created: chrono::Utc::now(),
             updated: chrono::Utc::now(),
+            sensitivity: "personal".into(),
         }
     }
 

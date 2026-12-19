@@ -43,7 +43,11 @@ fn tools() -> Value {
         { "name": "inbox", "description": "Read waiting messages for this session's slot, role and held work.",
           "inputSchema": obj(json!({ "peek": { "type": "boolean", "description": "look without marking read" } }), &[]) },
         { "name": "events", "description": "Recent events. kind: e.g. log or work.* for a family.",
-          "inputSchema": obj(json!({ "kind": { "type": "string" }, "work": { "type": "string" }, "task": { "type": "string" }, "since": { "type": "integer" }, "limit": { "type": "integer" } }), &[]) }
+          "inputSchema": obj(json!({ "kind": { "type": "string" }, "work": { "type": "string" }, "task": { "type": "string" }, "since": { "type": "integer" }, "limit": { "type": "integer" } }), &[]) },
+        { "name": "events_wait", "description": "Wait for events instead of polling: returns at once with any stored events after `after`, otherwise as soon as a new matching event arrives, or empty after `timeout` seconds (default 60, at most 300). Pass the returned `last` as `after` next time.",
+          "inputSchema": obj(json!({ "after": { "type": "integer" }, "kind": { "type": "string" }, "work": { "type": "string" }, "task": { "type": "string" }, "timeout": { "type": "integer" } }), &[]) },
+        { "name": "task_log", "description": "Render a task's log.md from its events (markdown). The hub never writes into a base; `cb task log <task> --write` does.",
+          "inputSchema": obj(json!({ "task": { "type": "string" }, "sensitivity": { "type": "string", "description": "the task's sensitivity (default personal)" } }), &["task"]) }
     ])
 }
 
@@ -151,9 +155,73 @@ impl State {
                 }
                 c.get("/v1/events", &q)?
             }
+            "events_wait" => {
+                let filter = client::StreamFilter { kind: str_arg("kind"), work: str_arg("work"), task: str_arg("task") };
+                let after = a.get("after").and_then(Value::as_i64);
+                let secs = a.get("timeout").and_then(Value::as_u64).unwrap_or(60).clamp(1, 300);
+                wait_events(c, after, &filter, std::time::Duration::from_secs(secs))?
+            }
+            "task_log" => {
+                let mut q = vec![("format", "json".to_string())];
+                if let Some(sn) = str_arg("sensitivity") {
+                    q.push(("sensitivity", sn));
+                }
+                c.get(&format!("/v1/tasks/{}/log", str_arg("task").unwrap_or_default()), &q)?
+            }
             other => anyhow::bail!("unknown tool {other}"),
         })
     }
+}
+
+/// Stored events after `after` if there are any, else the first new one, else nothing by the timeout.
+fn wait_events(c: &Client, after: Option<i64>, filter: &client::StreamFilter, timeout: std::time::Duration) -> Result<Value> {
+    const MAX: usize = 200;
+    // Without `after`, wait from now; returning `last` lets the next call miss nothing.
+    let after = match after {
+        Some(a) => a,
+        None => c.newest_event()?,
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    let mut got: Vec<Value> = Vec::new();
+    let mut caught_up = false;
+    let r = c.stream_events(Some(after), filter, Some(deadline), |item| {
+        Ok(match item {
+            client::StreamItem::Event(e) => {
+                got.push(e);
+                if caught_up || got.len() >= MAX {
+                    client::Flow::Stop
+                } else {
+                    client::Flow::Continue
+                }
+            }
+            client::StreamItem::CaughtUp => {
+                caught_up = true;
+                if got.is_empty() {
+                    client::Flow::Continue
+                } else {
+                    client::Flow::Stop
+                }
+            }
+        })
+    });
+    let last = match r {
+        Ok(end) => end.last.unwrap_or(after),
+        // A hub that cannot stream: one poll instead.
+        Err(e) if client::status_of(&e) == Some(404) => {
+            let mut q: Vec<(&str, String)> = vec![("limit", MAX.to_string())];
+            for (k, v) in [("kind", &filter.kind), ("work", &filter.work), ("task", &filter.task)] {
+                if let Some(v) = v {
+                    q.push((k, v.clone()));
+                }
+            }
+            q.push(("since", after.to_string()));
+            got = c.get("/v1/events", &q)?.as_array().cloned().unwrap_or_default();
+            after
+        }
+        Err(e) => return Err(e),
+    };
+    let last = got.last().and_then(|e| e.get("id")).and_then(Value::as_i64).unwrap_or(last);
+    Ok(json!({ "events": got, "last": last, "timed_out": got.is_empty() }))
 }
 
 fn reply(out: &mut impl Write, id: &Value, result: Value) -> Result<()> {

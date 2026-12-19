@@ -239,6 +239,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "tokio-stream",
  "ureq",
  "walkdir",
 ]

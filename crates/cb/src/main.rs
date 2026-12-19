@@ -127,8 +127,15 @@ enum Command {
         #[command(subcommand)]
         action: hub::commands::MsgCmd,
     },
-    /// Read the hub's event record.
+    /// Read the hub's event record, or follow it live with --follow.
     Events(hub::commands::EventsArgs),
+    /// Task helpers: render a task's log.md from the hub's events.
+    Task {
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: hub::commands::TaskCmd,
+    },
     /// Serve the hub's operations to an agent over MCP (stdin/stdout).
     Mcp,
     /// Start agents on this node for the work waiting for its slots. Runs until stopped.
@@ -266,6 +273,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Log(a) => hub_cmd(&cli.base, &cli.sets, |c| hub::commands::log(c, a)),
         Command::Msg { json, action } => hub_cmd(&cli.base, &cli.sets, |c| hub::commands::msg(c, action, json)),
         Command::Events(a) => hub_cmd(&cli.base, &cli.sets, |c| hub::commands::events(c, a)),
+        Command::Task { json, action } => hub_cmd(&cli.base, &cli.sets, |c| hub::commands::task(c, action, json)),
         Command::Mcp => {
             let cfg = config::Config::load_or_defaults(cli.base.as_deref(), &cli.sets)?;
             hub::mcp::run(cfg)?;

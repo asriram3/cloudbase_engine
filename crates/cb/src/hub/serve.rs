@@ -39,7 +39,7 @@ fn ok<T: serde::Serialize>(v: T) -> R {
     serde_json::to_value(v).map(Json).map_err(|e| HubError::Internal(e.into()))
 }
 
-async fn auth(store: &Store, headers: &HeaderMap) -> Result<Actor, HubError> {
+pub(crate) async fn auth(store: &Store, headers: &HeaderMap) -> Result<Actor, HubError> {
     let token = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -64,7 +64,8 @@ pub async fn pending_migrations(store: &Store) -> Result<Vec<i64>> {
     Ok(super::MIGRATOR.iter().map(|m| m.version).filter(|v| !applied.contains(v)).collect())
 }
 
-pub fn router(store: Store) -> Router {
+pub fn router(store: Store, feed: super::stream::Feed) -> Router {
+    let stream = Router::new().route("/v1/events/stream", get(super::stream::handler)).with_state(feed);
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/whoami", get(whoami))
@@ -81,7 +82,9 @@ pub fn router(store: Store) -> Router {
         .route("/v1/events", get(events_list).post(events_add))
         .route("/v1/messages", post(message_send))
         .route("/v1/inbox", get(inbox))
+        .route("/v1/tasks/{id}/log", get(task_log))
         .with_state(store)
+        .merge(stream)
 }
 
 pub async fn run(settings: HubSettings) -> Result<()> {
@@ -108,7 +111,15 @@ pub async fn run(settings: HubSettings) -> Result<()> {
         }
     });
 
-    axum::serve(listener, router(store)).with_graceful_shutdown(shutdown()).await?;
+    // Open event streams never end on their own, so shutdown tells them to.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let feed = super::stream::Feed::start(store.clone(), stop_rx);
+    axum::serve(listener, router(store, feed))
+        .with_graceful_shutdown(async move {
+            shutdown().await;
+            let _ = stop_tx.send(true);
+        })
+        .await?;
     eprintln!("cb serve: stopped");
     Ok(())
 }
@@ -140,8 +151,8 @@ async fn whoami(State(s): State<Store>, h: HeaderMap) -> R {
 }
 
 async fn roster(State(s): State<Store>, h: HeaderMap) -> R {
-    auth(&s, &h).await?;
-    ok(s.roster().await?)
+    let a = auth(&s, &h).await?;
+    ok(s.roster(&a).await?)
 }
 
 #[derive(Deserialize)]
@@ -173,8 +184,8 @@ async fn session_end(State(s): State<Store>, h: HeaderMap, Path(id): Path<String
 }
 
 async fn work_list(State(s): State<Store>, h: HeaderMap, Query(f): Query<WorkFilter>) -> R {
-    auth(&s, &h).await?;
-    ok(s.list_work(f).await?)
+    let a = auth(&s, &h).await?;
+    ok(s.list_work(&a, f).await?)
 }
 
 async fn work_add(State(s): State<Store>, h: HeaderMap, Json(b): Json<NewWork>) -> R {
@@ -183,8 +194,8 @@ async fn work_add(State(s): State<Store>, h: HeaderMap, Json(b): Json<NewWork>) 
 }
 
 async fn work_get(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R {
-    auth(&s, &h).await?;
-    ok(s.get_work(&id).await?)
+    let a = auth(&s, &h).await?;
+    ok(s.get_work(&a, &id).await?)
 }
 
 #[derive(Deserialize)]
@@ -220,8 +231,8 @@ async fn work_cancel(State(s): State<Store>, h: HeaderMap, Path(id): Path<String
 }
 
 async fn events_list(State(s): State<Store>, h: HeaderMap, Query(f): Query<EventFilter>) -> R {
-    auth(&s, &h).await?;
-    ok(s.events(f).await?)
+    let a = auth(&s, &h).await?;
+    ok(s.events(&a, f).await?)
 }
 
 async fn events_add(State(s): State<Store>, h: HeaderMap, Json(b): Json<NewEvent>) -> R {
@@ -244,4 +255,22 @@ struct InboxQuery {
 async fn inbox(State(s): State<Store>, h: HeaderMap, Query(q): Query<InboxQuery>) -> R {
     let a = auth(&s, &h).await?;
     ok(s.inbox(&a, &q.session, q.peek).await?)
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    /// The task's own sensitivity: the log is labelled with it and holds nothing above it.
+    sensitivity: Option<String>,
+    /// md (default): the file itself, as text/markdown; json: the file plus what went into it.
+    format: Option<String>,
+}
+
+async fn task_log(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>, Query(q): Query<LogQuery>) -> Result<Response, HubError> {
+    let a = auth(&s, &h).await?;
+    let log = s.task_log(&a, &id, q.sensitivity.as_deref()).await?;
+    Ok(match q.format.as_deref() {
+        Some("json") => Json(log).into_response(),
+        None | Some("md") => ([(axum::http::header::CONTENT_TYPE, "text/markdown; charset=utf-8")], log.markdown).into_response(),
+        Some(f) => return Err(HubError::BadRequest(format!("format {f:?} must be md or json"))),
+    })
 }

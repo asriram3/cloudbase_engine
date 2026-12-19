@@ -48,11 +48,14 @@ pub enum UserCmd {
 
 #[derive(Subcommand)]
 pub enum NodeCmd {
-    /// Add a node (matching an entry in fleet/nodes/). Safe to rerun.
+    /// Add a node (matching an entry in fleet/nodes/), or update its title and clearance. Safe to rerun.
     Add {
         id: String,
         #[arg(long)]
         title: Option<String>,
+        /// open, personal or private; a new node gets personal.
+        #[arg(long)]
+        clearance: Option<String>,
     },
     List,
 }
@@ -76,6 +79,7 @@ pub enum TokenCmd {
     },
 }
 
+type NodeRow = (String, Option<String>, Option<DateTime<Utc>>, String);
 type TokenRow = (String, String, String, Option<String>, DateTime<Utc>, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
 
 pub fn run(settings: &HubSettings, cmd: HubCmd) -> Result<()> {
@@ -141,24 +145,32 @@ async fn dispatch(pool: &PgPool, cmd: HubCmd) -> Result<()> {
                 println!("{id:<16} {c:<10} {:<6} {name}", if a { "yes" } else { "" });
             }
         }
-        HubCmd::Node { action: NodeCmd::Add { id, title } } => {
+        HubCmd::Node { action: NodeCmd::Add { id, title, clearance } } => {
             if !valid_id(&id) {
                 bail!("node id {id:?} must be lowercase letters, digits, dots and dashes");
             }
-            sqlx::query("insert into nodes (id, title) values ($1, $2) on conflict (id) do update set title = coalesce(excluded.title, nodes.title)")
-                .bind(&id)
-                .bind(&title)
-                .execute(pool)
-                .await?;
-            println!("node {id}");
+            if clearance.as_deref().is_some_and(|c| !["open", "personal", "private"].contains(&c)) {
+                bail!("clearance must be open, personal or private");
+            }
+            let (c,): (String,) = sqlx::query_as(
+                "insert into nodes (id, title, clearance) values ($1, $2, coalesce($3, 'personal'))
+                 on conflict (id) do update set title = coalesce(excluded.title, nodes.title), clearance = coalesce($3, nodes.clearance)
+                 returning clearance",
+            )
+            .bind(&id)
+            .bind(&title)
+            .bind(&clearance)
+            .fetch_one(pool)
+            .await?;
+            println!("node {id}: clearance {c}");
         }
         HubCmd::Node { action: NodeCmd::List } => {
-            let rows: Vec<(String, Option<String>, Option<DateTime<Utc>>)> =
-                sqlx::query_as("select id, title, last_seen from nodes order by id").fetch_all(pool).await?;
-            println!("{:<16} {:<22} TITLE", "NODE", "LAST SEEN");
-            for (id, t, seen) in rows {
+            let rows: Vec<NodeRow> =
+                sqlx::query_as("select id, title, last_seen, clearance from nodes order by id").fetch_all(pool).await?;
+            println!("{:<16} {:<10} {:<22} TITLE", "NODE", "CLEARANCE", "LAST SEEN");
+            for (id, t, seen, c) in rows {
                 println!(
-                    "{id:<16} {:<22} {}",
+                    "{id:<16} {c:<10} {:<22} {}",
                     seen.map(|s| s.format("%Y-%m-%d %H:%M").to_string()).unwrap_or("-".into()),
                     t.unwrap_or_default()
                 );
