@@ -55,6 +55,7 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
     let cfg = Config::load(base, sets)?;
     let fleet = cfg.path("paths.fleet").unwrap_or_else(|| base.join("fleet"));
     let local = base.join(LOCAL_CONFIG);
+    let mut planned_root = None;
     let node = if local.exists() {
         let node = cfg.get_str("node");
         s.kept(&format!("{LOCAL_CONFIG} exists; kept as it is (node: {})", node.as_deref().unwrap_or("not set")));
@@ -81,6 +82,7 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
             "# This machine's settings. Git-ignored: never commit it. See `cb help config`.\nnode: {node}\nrepos:\n  root: {root}\n"
         );
         s.doing(&format!("write {LOCAL_CONFIG} (node: {node}, repos root: {root})"));
+        planned_root = Some(root.clone());
         if !opts.dry_run {
             std::fs::write(&local, text).with_context(|| format!("cannot write {}", local.display()))?;
         }
@@ -176,6 +178,12 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
         s.note("the base is not a git repo yet; run `git init` there, then rerun `cb setup`");
     }
 
+    pointer_step(&s, base, opts.dry_run)?;
+
+    println!("\nWorkspace instructions for coding agents (cb help workspace)");
+    let cfg = Config::load(base, sets)?;
+    workspace_step(&s, &cfg, planned_root.as_deref(), opts.dry_run)?;
+
     println!("\nChecks");
     let cfg = Config::load(base, sets)?;
     let findings = config::check(&cfg);
@@ -198,6 +206,110 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
     println!("\nNot built yet (later engine versions add them here): tokens into secrets/, registering with the hub, `cb agents sync`, the tour.");
     println!("Run `cb doctor` any time to check this machine.");
     Ok(())
+}
+
+/// The pointer that lets `cb` find this base from any folder. Replaced only when missing or stale.
+fn pointer_step(s: &Steps, base: &Path, dry_run: bool) -> Result<()> {
+    println!("\nFinding the base from any folder");
+    let Some(file) = crate::base::pointer_path() else {
+        s.note("neither XDG_CONFIG_HOME nor HOME is set, so there is nowhere to keep the pointer to this base");
+        return Ok(());
+    };
+    let write = |verb: &str| -> Result<()> {
+        s.doing(&format!("{verb} {} (it points at {})", tilde(&file), tilde(base)));
+        if !dry_run {
+            std::fs::create_dir_all(file.parent().expect("has a parent"))?;
+            std::fs::write(&file, format!("{}\n", base.display())).with_context(|| format!("cannot write {}", file.display()))?;
+        }
+        Ok(())
+    };
+    match crate::base::read_pointer() {
+        None => write("write the pointer"),
+        Some(dir) => {
+            let same = dir.canonicalize().is_ok_and(|d| d == base.canonicalize().unwrap_or_else(|_| base.to_path_buf()));
+            if same {
+                s.kept(&format!("{} points at this base", tilde(&file)));
+                Ok(())
+            } else if crate::base::is_base(&dir) {
+                s.note(&format!(
+                    "{} points at another base, {}; kept. Delete it or put this base's path in it to switch",
+                    tilde(&file),
+                    tilde(&dir)
+                ));
+                Ok(())
+            } else {
+                write(&format!("replace the stale pointer to {} in", tilde(&dir)))
+            }
+        }
+    }
+}
+
+fn workspace_step(s: &Steps, cfg: &Config, planned_root: Option<&str>, dry_run: bool) -> Result<()> {
+    use crate::workspace::{self, Codex, Plan, State};
+    let (root, files) = match workspace::plan(cfg, planned_root) {
+        Plan::Skip(why) => {
+            s.kept(&format!("skipped: {why}"));
+            return Ok(());
+        }
+        Plan::Write { root, files } => (root, files),
+    };
+    let extra = cfg.get_str("workspace.extra").unwrap_or_else(|| workspace::DEFAULT_EXTRA.into());
+    let mut agents_ours = true;
+    for (i, (path, want)) in files.iter().enumerate() {
+        let shown = tilde(path);
+        let verb = match workspace::state(path, want) {
+            State::Current => {
+                s.kept(&format!("{shown} is up to date"));
+                continue;
+            }
+            State::Missing => "write",
+            State::Stale => "update",
+            State::Foreign => {
+                if i == 0 {
+                    agents_ours = false;
+                }
+                s.note(&format!(
+                    "{shown} exists and was not written by cb setup; left alone. To adopt it, move it away (merging \
+                     anything worth keeping into {extra} in the base), then rerun cb setup"
+                ));
+                continue;
+            }
+        };
+        s.doing(&format!("{verb} {shown}"));
+        if !dry_run {
+            std::fs::write(path, want).with_context(|| format!("cannot write {}", path.display()))?;
+        }
+    }
+    if is_git_repo(&root) {
+        s.note(&format!("{} is inside a git repo: keep its AGENTS.md and CLAUDE.md out of commits, they name your projects", tilde(&root)));
+    }
+    let target = root.join("AGENTS.md");
+    match workspace::codex_state(cfg, &target) {
+        Codex::NotUsed => {}
+        Codex::Linked(link) => s.kept(&format!("{} links to the workspace AGENTS.md (for Codex)", tilde(&link))),
+        Codex::Own(link) => s.note(&format!(
+            "{} is Codex's own file; left alone, so Codex does not see the workspace instructions (see cb help workspace)",
+            tilde(&link)
+        )),
+        Codex::Unlinked(link) if agents_ours => {
+            s.doing(&format!("link {} to {} (Codex reads no folders above a repo)", tilde(&link), tilde(&target)));
+            if !dry_run {
+                symlink(&target, &link).with_context(|| format!("cannot link {}", link.display()))?;
+            }
+        }
+        Codex::Unlinked(_) => {}
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(not(unix))]
+fn symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "links are only made on unix; copy the file by hand"))
 }
 
 fn rel(base: &Path, p: &Path) -> String {

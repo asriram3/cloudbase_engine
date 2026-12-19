@@ -6,7 +6,7 @@ Settings come in layers. Each one overrides the ones before it:
 2. **`config.yaml`**: the base's settings, shared by every machine and committed. Never secrets.
 3. **`config.local.yaml`**: this machine only, git-ignored. `cb setup` writes it.
 4. **`CLOUDBASE_*` environment variables**: a double underscore separates levels, so
-   `CLOUDBASE_WORK__LEASE=5m` sets `work.lease`. (`CLOUDBASE_DIR` chooses the base instead.)
+   `CLOUDBASE_WORK__LEASE=5m` sets `work.lease`. (`CLOUDBASE_DIR` chooses the base instead; see `cb help base`.)
 5. **`--set key=value` flags**, for one run: `cb --set work.lease=5m config get work.lease`
 
 Maps merge key by key; anything else is replaced whole.
@@ -37,6 +37,8 @@ Maps merge key by key; anything else is replaced whole.
 | `lint.exclude`, `lint.not_entries` | either | What `cb lint` skips. |
 | `node` | config.local.yaml | This machine's node, matching `fleet/nodes/<node>.md`. |
 | `repos.root`, `repos.paths` | config.local.yaml | Where repos are cloned on this machine. |
+| `workspace.enabled`, `workspace.extra`, `workspace.codex` | either | The workspace instruction files `cb setup` writes, the base's own additions to them, and the Codex link. See `cb help workspace`. |
+| `workspace.root` | config.local.yaml | Where to write them; defaults to `repos.root`. |
 | `runner.enabled`, `runner.runtimes` | config.local.yaml | Whether this machine runs agents (`cb runner`), and which runtimes. |
 | `runner.max_concurrent`, `runner.poll`, `runner.timeout`, `runner.retry_after` | config.local.yaml | Runs at a time (default 1), how often to ask the hub (30s), the longest a run may take (2h), how long a slot waits after its work went back (5m). |
 | `runner.worktree_root` | config.local.yaml | Where run worktrees and logs go, relative to the base (default `.cb/worktrees`, git-ignored). |

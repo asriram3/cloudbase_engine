@@ -40,6 +40,17 @@ runner:
     # Added after `-p "<prompt>"`. Headless runs cannot ask for permission, so allow what agents need.
     args: [--permission-mode, acceptEdits, --allowedTools, "Bash(cb *) Bash(git *)"]
 
+# Workspace instruction files: `cb setup` writes AGENTS.md and CLAUDE.md in the repos root, so coding agents
+# started in any project repo know the base. See `cb help workspace`.
+workspace:
+  enabled: true
+  # Where to write them; unset means repos.root. Per machine: set it in config.local.yaml.
+  # root: ~/dev
+  # The base's own additions, appended under their own heading. Relative to the base.
+  extra: agents/_common/workspace.md
+  # Link ~/.codex/AGENTS.md to the generated file when Codex is installed and has none of its own.
+  codex: true
+
 budgets:
   reserve: 20%
 

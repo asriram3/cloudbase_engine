@@ -83,6 +83,8 @@ pub fn run(base: &Path, found_by: FoundBy, sets: &[String]) -> bool {
         Some(v) => d.say(Status::Ok, &v),
         None => d.say(Status::Fail, "git is not installed"),
     }
+    pointer_check(&mut d, base);
+    workspace_checks(&mut d, &cfg);
 
     hub_checks(&mut d, &cfg);
     runner_checks(&mut d, &cfg);
@@ -137,6 +139,54 @@ pub fn run(base: &Path, found_by: FoundBy, sets: &[String]) -> bool {
         Status::Fail => println!("Something needs fixing: see FAIL above."),
     }
     d.worst != Status::Fail
+}
+
+/// The pointer lets `cb` find the base from any folder.
+fn pointer_check(d: &mut Doctor, base: &Path) {
+    let Some(file) = crate::base::pointer_path() else {
+        d.say(Status::Warn, "no HOME or XDG_CONFIG_HOME, so cb cannot find the base from other folders");
+        return;
+    };
+    let shown = tilde(&file);
+    match crate::base::read_pointer() {
+        None => d.say(Status::Warn, &format!("no pointer at {shown}, so cb finds the base only from inside it; run `cb setup`")),
+        Some(dir) if dir.canonicalize().ok().is_some_and(|d| Some(d) == base.canonicalize().ok()) => {
+            d.say(Status::Ok, &format!("{shown} points at this base, so cb works from any folder"))
+        }
+        Some(dir) => {
+            d.say(Status::Warn, &format!("{shown} points at {}, not this base; run `cb setup` here, or fix the file", tilde(&dir)))
+        }
+    }
+}
+
+fn workspace_checks(d: &mut Doctor, cfg: &Config) {
+    use crate::workspace::{self, Codex, Plan, State};
+    println!("\nWorkspace instructions (cb help workspace)");
+    let (root, files) = match workspace::plan(cfg, None) {
+        Plan::Skip(why) => {
+            d.say(Status::Ok, &format!("not written: {why}"));
+            return;
+        }
+        Plan::Write { root, files } => (root, files),
+    };
+    for (path, want) in &files {
+        let shown = tilde(path);
+        match workspace::state(path, want) {
+            State::Current => d.say(Status::Ok, &format!("{shown} is up to date")),
+            State::Missing => d.say(Status::Warn, &format!("{shown} is missing; `cb setup` writes it")),
+            State::Stale => d.say(Status::Warn, &format!("{shown} is out of date with the base; `cb setup` refreshes it")),
+            State::Foreign => d.say(
+                Status::Warn,
+                &format!("{shown} was not written by cb setup, so it is left alone; see `cb help workspace` to adopt it"),
+            ),
+        }
+    }
+    match workspace::codex_state(cfg, &root.join("AGENTS.md")) {
+        Codex::NotUsed => {}
+        Codex::Linked(l) => d.say(Status::Ok, &format!("{} links to the workspace AGENTS.md (Codex)", tilde(&l))),
+        Codex::Unlinked(l) => d.say(Status::Warn, &format!("Codex is installed but {} is missing; `cb setup` links it", tilde(&l))),
+        Codex::Own(l) => d.say(Status::Ok, &format!("{} is Codex's own file, so Codex does not see the workspace instructions", tilde(&l))),
+    }
 }
 
 /// Only when this machine runs agents: problems here fail, since the runner would not work.

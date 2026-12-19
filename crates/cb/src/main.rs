@@ -14,6 +14,7 @@ mod runner;
 mod setup;
 mod types;
 mod util;
+mod workspace;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -24,7 +25,7 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(name = "cb", version, about = "The Cloudbase engine: reads, checks and runs a base", disable_help_subcommand = true)]
 struct Cli {
-    /// The base folder. Otherwise CLOUDBASE_DIR, then the nearest folder upward with a config.yaml.
+    /// The base folder. Otherwise CLOUDBASE_DIR, then the nearest folder upward with a config.yaml, then the pointer cb setup wrote.
     #[arg(long, global = true, value_name = "DIR")]
     base: Option<PathBuf>,
     /// Override one setting for this run, e.g. --set work.lease=5m. Repeatable.

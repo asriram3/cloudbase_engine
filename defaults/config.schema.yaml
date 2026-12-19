@@ -63,6 +63,14 @@ repos:
   keys:
     root: { type: path, description: Folder holding the repos, e.g. ~/dev. }
     paths: { type: map, open: true, description: Repos that are not under root. }
+workspace:
+  type: map
+  description: "Workspace instruction files cb setup writes in the repos root. See `cb help workspace`."
+  keys:
+    enabled: { type: boolean, description: Whether cb setup writes them. }
+    root: { type: path, where: local, description: "Where to write them; defaults to repos.root." }
+    extra: { type: path, description: "The base's own additions, relative to the base (default agents/_common/workspace.md)." }
+    codex: { type: boolean, description: "Link ~/.codex/AGENTS.md to the generated file when Codex has none of its own." }
 runner:
   type: map
   where: local

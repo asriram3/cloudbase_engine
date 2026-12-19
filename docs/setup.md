@@ -9,9 +9,15 @@
    `--repos-root` sets the repos folder (default: the base's parent folder).
 3. **Node entry:** creates `fleet/nodes/<node>.md` if there is none.
 4. **Secrets:** creates `secrets/` (mode 700), and `.env` from `.env.example` (mode 600) if missing.
-5. **Git:** makes sure `config.local.yaml`, `.env` and `secrets/` are git-ignored, adding lines to `.gitignore`
+5. **Git:** makes sure `config.local.yaml`, `.env`, `secrets/` and `.cb/` are git-ignored, adding lines to `.gitignore`
    if not.
-6. **Checks:** runs `cb config check` and `cb lint` and summarises them.
+6. **Pointer:** writes the base's absolute path to `$XDG_CONFIG_HOME/cloudbase/base` (default
+   `~/.config/cloudbase/base`), so `cb` finds the base from any folder (see `cb help base`). A stale pointer (to a
+   folder that is no longer a base) is replaced; one pointing at another base is kept, with a note.
+7. **Workspace instructions:** writes `AGENTS.md` and `CLAUDE.md` in the repos root, so coding agents started in
+   any project repo know the base, and links `~/.codex/AGENTS.md` to them when Codex has none of its own. Never
+   overwrites a file it did not generate. See `cb help workspace`.
+8. **Checks:** runs `cb config check` and `cb lint` and summarises them.
 
 Later engine versions add: asking for tokens into `secrets/`, registering the node with the hub,
 `cb agents sync`, and the tour.
