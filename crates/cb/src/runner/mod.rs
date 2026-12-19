@@ -205,7 +205,9 @@ pub fn run(cfg: &Config, once: bool) -> Result<()> {
         if once && started == 0 && running.is_empty() {
             break;
         }
-        wait(&rx, if once { Duration::from_secs(3600) } else { settings.poll });
+        // A run sends its wake-up just before its thread ends, so `reap` can miss it; waiting at most one poll
+        // interval means a missed wake-up costs a poll, never a hang (`--once` included).
+        wait(&rx, settings.poll);
     }
     if stopping() {
         say(format!("stopping: {} run(s) to wind down", running.len()));
