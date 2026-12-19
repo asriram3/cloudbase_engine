@@ -85,6 +85,7 @@ pub fn run(base: &Path, found_by: FoundBy, sets: &[String]) -> bool {
     }
 
     hub_checks(&mut d, &cfg);
+    runner_checks(&mut d, &cfg);
 
     println!("\nSecrets");
     if is_git_repo(base) {
@@ -136,6 +137,18 @@ pub fn run(base: &Path, found_by: FoundBy, sets: &[String]) -> bool {
         Status::Fail => println!("Something needs fixing: see FAIL above."),
     }
     d.worst != Status::Fail
+}
+
+/// Only when this machine runs agents: problems here fail, since the runner would not work.
+fn runner_checks(d: &mut Doctor, cfg: &Config) {
+    println!("\nRunner");
+    if cfg.get("runner.enabled").and_then(|v| v.as_bool()) != Some(true) {
+        d.say(Status::Ok, "not enabled on this machine (runner.enabled)");
+        return;
+    }
+    for (good, msg) in crate::runner::doctor_lines(cfg) {
+        d.say(if good { Status::Ok } else { Status::Fail }, &msg);
+    }
 }
 
 /// The hub is optional until a base uses one: problems here warn, never fail.

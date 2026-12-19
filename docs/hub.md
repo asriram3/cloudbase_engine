@@ -41,7 +41,7 @@ The hub is deterministic code with no AI in it. Only the engine touches the tabl
 
 Every client command takes `--json`.
 
-Events named `session.*`, `work.*`, `roster.*` and `message.*` are written by the hub itself; `cb log` uses `log` or your own kinds such as `log.decision`.
+Events named `session.*`, `work.*`, `roster.*` and `message.*` are written by the hub itself; `cb runner` writes `runner.*`; `cb log` uses `log` or your own kinds such as `log.decision`.
 
 ## Settings
 
@@ -112,4 +112,4 @@ JSON in and out, `Authorization: Bearer <token>`; errors are `{"error": "..."}` 
 
 ## Not yet
 
-Streaming events to runners (Postgres `LISTEN`/`NOTIFY` is already fired on every event), generating each task's `log.md` from its events, applying clearance, budgets and approvals, and `cb runner`.
+Streaming events to runners (Postgres `LISTEN`/`NOTIFY` is already fired on every event), generating each task's `log.md` from its events, and applying clearance, budgets and approvals. `cb runner`, which starts agents for queued work, is in `cb help runner`.

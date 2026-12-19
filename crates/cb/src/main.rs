@@ -10,6 +10,7 @@ mod hub;
 mod init;
 mod lint;
 mod report;
+mod runner;
 mod setup;
 mod types;
 mod util;
@@ -130,6 +131,12 @@ enum Command {
     Events(hub::commands::EventsArgs),
     /// Serve the hub's operations to an agent over MCP (stdin/stdout).
     Mcp,
+    /// Start agents on this node for the work waiting for its slots. Runs until stopped.
+    Runner {
+        /// Start what can start now, wait for those runs to end, and exit.
+        #[arg(long)]
+        once: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -262,6 +269,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Mcp => {
             let cfg = config::Config::load_or_defaults(cli.base.as_deref(), &cli.sets)?;
             hub::mcp::run(cfg)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Runner { once } => {
+            let cfg = config::Config::load_or_defaults(cli.base.as_deref(), &cli.sets)?;
+            runner::run(&cfg, once)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Doctor => {
