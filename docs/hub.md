@@ -9,6 +9,8 @@ The hub is `cb serve`: one program in front of a Postgres database that holds th
 - **events**: the record of everything that happened;
 - **messages** between slots, roles and tasks.
 
+Work, messages and events each carry a **sensitivity**, and users and nodes a **clearance** (see [Clearance](#clearance)).
+
 The hub is deterministic code with no AI in it. Only the engine touches the tables: everyone else goes through the HTTP API, the `cb` commands below, or `cb mcp`.
 
 ## How work flows
@@ -31,17 +33,75 @@ The hub is deterministic code with no AI in it. Only the engine touches the tabl
 | `cb whoami` | who the token belongs to, and the current session |
 | `cb roster` / `cb roster add R` | list slots and who holds them; add a slot |
 | `cb work list` / `add` / `show` / `next` / `claim` / `done` / `fail` / `release` / `cancel` | the queue |
-| `cb log <text>` | record an event (`--kind log.decision`, `--work`, `--task`, `--data '{...}'`) |
+| `cb log <text>` | record an event (`--kind log.decision`, `--work`, `--task`, `--data '{...}'`, `--sensitivity`) |
 | `cb msg send <to> <text>` | to `instance:<id>`, `role:<role>` (any one live instance), `task:<id>`, or a bare name |
 | `cb msg inbox` | read waiting messages for the slot, its role and the work it holds (`--peek` keeps them unread) |
-| `cb events` | the record (`--kind work.*`, `--work`, `--task`, `--since`, `--follow`) |
+| `cb events` | the record (`--kind work.*`, `--work`, `--task`, `--since`); `--follow` keeps printing new events live |
+| `cb task log <task>` | render the task's `log.md` from its events; `--write` puts it in the task folder |
 | `cb mcp` | the same operations as MCP tools for agents, on stdin/stdout |
 | `cb serve` | run the hub |
 | `cb hub ...` | admin straight on the database (below) |
 
-Every client command takes `--json`.
+Every client command takes `--json`. `cb work add` and `cb msg send` take `--sensitivity open|personal|private` (default `personal`), and `cb work list --task <id>` lists one task's work.
 
 Events named `session.*`, `work.*`, `roster.*` and `message.*` are written by the hub itself; `cb log` uses `log` or your own kinds such as `log.decision`.
+
+## Live events
+
+`cb serve` keeps **one** Postgres connection listening on `cb_events` (the events table notifies it on every insert) and fans new events out to every streaming client, so a hundred followers cost the database one connection. Clients stream from `GET /v1/events/stream`, as Server-Sent Events:
+
+```
+GET /v1/events/stream?after=120&kind=work.*      (also work=, task=; Last-Event-ID works as after)
+
+id: 121
+data: {"id":121,"kind":"work.claimed","work":"base-23",...}
+
+: caught-up
+: keep-alive
+```
+
+- With `after`, the stored events after that id come first, then `: caught-up`, then live events. Without it, only new events.
+- `kind` filters as in `cb events`: an exact kind (`log`), or a family (`work` or `work.*`).
+- A `: keep-alive` comment comes every 15 seconds when nothing happens; clients treat 45 quiet seconds as a dead connection.
+- The hub reads new rows itself on each notification and every 5 seconds as well, so a dropped `LISTEN` connection only delays events. It rereads a short window behind the newest id, so an event whose transaction committed late is still sent.
+- The stream holds nothing above the caller's clearance, like everything else.
+
+`cb events --follow` prints the last `--limit` events, then streams; if the hub cannot stream (an older hub, a proxy in the way) it polls every two seconds instead and tries the stream again each minute. Runners use the same loop, `client::follow_events`, to wake up when work or a message arrives. Agents on `cb mcp` have `events_wait`: it returns at once with stored events after `after`, otherwise with the first new event, or empty at the timeout; it returns `last` to pass as the next `after`.
+
+## Task logs
+
+The spec makes the hub the only writer of each task's `log.md`. The hub runs as a system user that cannot read anyone's base, so it **renders** the log and a client **writes** it:
+
+```sh
+cb task log base-1            # print the log
+cb task log base-1 --write    # write data/projects/<code>/tasks/base-1/log.md if it changed
+cb task log base-23 --write   # a work id finds its task
+```
+
+**What belongs to a task.** A work item belongs to a task through its `task` field (`cb work add ... --task base-1`), or by being work of kind `task` whose id is the task's id. The task's log gathers every event that names the task (`cb log --task base-1`, a message to `task:base-1`) or names work that belongs to it. Events recorded about work take the work's task on their own, so `cb log` inside a session holding `base-23` lands in `base-1`'s log.
+
+**The file.** A `log` entry with front matter `id: <task>-log`, `type: log`, `task: "[[<task>]]"`, `created` and `updated` (the dates of the first and last event) and `sensitivity` (the task's own, or the base's `sensitivity.default`). Then a table of the task's work and its status, and the events by day, in UTC. The text depends only on the events, so rendering again with nothing new changes nothing and `--write` leaves the file alone: a runner can refresh it after each piece of work and commit only real changes.
+
+**Sensitivity.** The log holds nothing above the task's sensitivity, even for a caller with higher clearance, because it lands in git next to the task. A caller whose clearance is below the task's gets a log that may be missing events and a warning; refresh such logs as someone cleared for the task.
+
+`GET /v1/tasks/{id}/log?sensitivity=personal` returns the file as `text/markdown`; add `format=json` for `{task, sensitivity, capped, events, last_event, markdown}`.
+
+## Clearance
+
+Every user and node has a clearance, `open`, `personal` or `private` (`cb hub user add --clearance`, `cb hub node add --clearance`; a node defaults to `personal`). Work, messages and events have a sensitivity, default `personal`. The hub never serves anything above the caller's clearance:
+
+| Where | Above your clearance |
+|---|---|
+| `cb work list`, `cb work show`, `cb work cancel` | left out, or "no work <id>", as if it did not exist |
+| `cb work next`, `cb work claim` | never handed out |
+| `cb msg inbox`, unread counts | left out, and left unread for someone cleared to read it |
+| `cb events`, the stream, `events_wait` | left out |
+| `cb task log` | left out (and capped at the task's sensitivity) |
+
+- Anyone may queue work or send a message **above** their own clearance; they just cannot read it back.
+- An event takes the sensitivity of its work (or message), or higher with `cb log --sensitivity`. A message about a piece of work is at least as sensitive as the work.
+- Session and roster events are `personal`.
+- Being an admin does not lift clearance: give an admin `--clearance private` to see everything.
 
 ## Settings
 
@@ -70,7 +130,7 @@ On the hub's machine, with Postgres running and a database owned by the hub's sy
 ```sh
 sudo -u cloudbase cb hub migrate                 # create or upgrade the tables; safe to rerun
 sudo -u cloudbase cb hub user add me --admin --clearance private
-sudo -u cloudbase cb hub node add laptop
+sudo -u cloudbase cb hub node add laptop          # --clearance open|personal|private (default personal)
 sudo -u cloudbase cb hub token issue --user me --label "laptop secrets/hub-token"
 ```
 
@@ -84,7 +144,7 @@ Run `cb serve` as a service: the engine ships `deploy/systemd/cb-serve.service`,
 - A session can only be used by the user or node that started it (or an admin).
 - A node may only add or take slots on itself.
 - Only the user who queued work, or an admin, may cancel it.
-- Clearance is recorded for each user but not yet applied: nothing the hub serves has a sensitivity yet.
+- Nothing above the caller's clearance is served; see [Clearance](#clearance).
 
 ## Checking
 
@@ -101,15 +161,17 @@ JSON in and out, `Authorization: Bearer <token>`; errors are `{"error": "..."}` 
 | `GET /v1/roster`, `POST /v1/roster` | `{role, runtime, node, id?}` |
 | `POST /v1/sessions` | `{role? or instance?, runtime?, node?, client?, create?}` |
 | `POST /v1/sessions/{id}/heartbeat`, `DELETE /v1/sessions/{id}` | |
-| `GET /v1/work`, `POST /v1/work` | `?status=open\|all\|queued,...&role=&session=`; `{title, role? or instance?, id?, kind?, project?, task?, priority?}` |
+| `GET /v1/work`, `POST /v1/work` | `?status=open\|all\|queued,...&role=&session=&task=`; `{title, role? or instance?, id?, kind?, project?, task?, priority?, sensitivity?}` |
 | `GET /v1/work/{id}` | |
 | `POST /v1/work/next`, `POST /v1/work/{id}/claim` | `{session}` |
 | `POST /v1/work/{id}/finish` | `{session, outcome: done\|failed\|release, result?}` |
 | `POST /v1/work/{id}/cancel` | |
-| `GET /v1/events`, `POST /v1/events` | `?since=&kind=&work=&task=&limit=`; `{kind?, text?, data?, session?, work?, task?}` |
-| `POST /v1/messages` | `{to, body, session?, work?}` |
+| `GET /v1/events`, `POST /v1/events` | `?since=&kind=&work=&task=&limit=`; `{kind?, text?, data?, session?, work?, task?, sensitivity?}` |
+| `GET /v1/events/stream` | `?after=&kind=&work=&task=`; Server-Sent Events (see [Live events](#live-events)) |
+| `POST /v1/messages` | `{to, body, session?, work?, sensitivity?}` |
+| `GET /v1/tasks/{id}/log` | `?sensitivity=&format=md\|json` |
 | `GET /v1/inbox` | `?session=&peek=` |
 
 ## Not yet
 
-Streaming events to runners (Postgres `LISTEN`/`NOTIFY` is already fired on every event), generating each task's `log.md` from its events, applying clearance, budgets and approvals, and `cb runner`.
+Budgets, approvals, per-role permissions, and `cb runner` (which will wake on the event stream and refresh task logs with `cb task log --write`).
