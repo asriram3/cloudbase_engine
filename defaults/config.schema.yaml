@@ -11,7 +11,7 @@ version:
 engine:
   type: version-range
   where: shared
-  description: The engine versions this base works with, e.g. ">=0.3, <0.4".
+  description: The engine versions this base works with, e.g. ">=0.4, <0.5".
 paths:
   type: map
   description: Folders inside the base, relative to it.

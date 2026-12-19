@@ -23,7 +23,7 @@ Maps merge key by key; anything else is replaced whole.
 | Key | Where | Meaning |
 |---|---|---|
 | `version` | config.yaml | Layout version of the base. This engine supports 1. |
-| `engine` | config.yaml | Engine versions the base works with, e.g. `">=0.3, <0.4"`. |
+| `engine` | config.yaml | Engine versions the base works with, e.g. `">=0.4, <0.5"`. |
 | `paths.data`, `paths.agents`, `paths.fleet` | either | Folders inside the base. |
 | `hub.url` | either | The hub's address on the private network. |
 | `hub.listen` | either | Where `cb serve` listens (`host:port`); a private address only. |
