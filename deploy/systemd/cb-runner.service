@@ -1,0 +1,42 @@
+# The Cloudbase runner: starts agents on this node for the work waiting for its slots. See `cb help runner`.
+# Install: edit User=, WorkingDirectory= and PATH below, copy to /etc/systemd/system/, put the cb binary
+# at /usr/local/bin/cb, then `systemctl enable --now cb-runner`.
+# Needs, in the base clone: secrets/hub-token (this node's token) and config.local.yaml with
+# `node: <this node>` and `runner: { enabled: true }`. Check with `cb doctor` as the same user.
+[Unit]
+Description=Cloudbase runner (cb runner)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# The node's working user, never root, and never the hub's user: agents run with these rights.
+User=claude
+Group=claude
+# That user's clone of the base.
+WorkingDirectory=/home/claude/base
+# Where the runtimes are installed (Claude Code usually puts `claude` in ~/.local/bin).
+Environment=PATH=/home/claude/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/cb runner
+Restart=on-failure
+RestartSec=10
+# SIGTERM goes to the runner alone; it stops its runs (10s grace each) and hands their work back.
+# Whatever is still running after TimeoutStopSec is killed.
+KillMode=mixed
+TimeoutStopSec=60
+
+# No ProtectHome=: the base, its worktrees, the agents' settings and sign-in (~/.claude) and the
+# runtimes live in the working user's home, and agents write there. For the same reason the system is
+# protected with `full` (read-only /usr, /boot, /etc) rather than `strict`.
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
