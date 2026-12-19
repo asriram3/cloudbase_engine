@@ -125,10 +125,13 @@ fn hub_end_to_end() {
     // Admin, straight on the database. Serving refuses an unmigrated database.
     let o = env.cmd(n, "", &["serve", "--listen", &format!("127.0.0.1:{port}")]).output().unwrap();
     assert!(!o.status.success() && text(&o).contains("cb hub migrate"), "{}", text(&o));
-    assert!(env.ok(n, "", &["hub", "migrate"]).contains("Applied 1 migration"));
+    assert!(env.ok(n, "", &["hub", "migrate"]).contains("Applied"));
     assert!(env.ok(n, "", &["hub", "migrate"]).contains("up to date"));
     env.ok(n, "", &["hub", "user", "add", "alex", "--admin", "--clearance", "private"]);
     env.ok(n, "", &["hub", "node", "add", "box1"]);
+    env.ok(n, "", &["hub", "user", "add", "sam", "--clearance", "personal"]);
+    assert!(env.ok(n, "", &["hub", "node", "add", "box2", "--clearance", "open"]).contains("clearance open"));
+    assert!(env.ok(n, "", &["hub", "node", "add", "box2"]).contains("clearance open"), "rerunning keeps the clearance");
     let user_token = String::from_utf8(env.cmd(n, "", &["hub", "token", "issue", "--user", "alex"]).output().unwrap().stdout)
         .unwrap()
         .trim()
@@ -137,6 +140,9 @@ fn hub_end_to_end() {
         .unwrap()
         .trim()
         .to_string();
+    let issue = |args: &[&str]| String::from_utf8(env.cmd(n, "", args).output().unwrap().stdout).unwrap().trim().to_string();
+    let sam_token = issue(&["hub", "token", "issue", "--user", "sam"]);
+    let open_token = issue(&["hub", "token", "issue", "--node", "box2"]);
     assert!(user_token.starts_with("cbt_") && node_token.starts_with("cbt_"));
     assert!(env.fails(n, "", &["hub", "token", "issue", "--node", "ghost"]).contains("no node ghost"));
     assert!(env.ok(n, "", &["hub", "token", "list"]).contains("user:alex"));
@@ -222,6 +228,7 @@ fn hub_end_to_end() {
             r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"work_finish","arguments":{"id":"base-99","outcome":"release"}}}"#,
             r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#,
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"leave","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"events_wait","arguments":{"after":0,"kind":"log","timeout":5}}}"#,
         ];
         for c in calls {
             writeln!(stdin, "{c}").unwrap();
@@ -230,7 +237,7 @@ fn hub_end_to_end() {
     drop(mcp.stdin.take());
     let out = mcp.wait_with_output().unwrap();
     let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(lines.len(), 7, "one reply per request, none for the notification: {}", text(&out));
+    assert_eq!(lines.len(), 8, "one reply per request, none for the notification: {}", text(&out));
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "cloudbase");
     assert!(lines[1]["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "work_next"));
     let tool_text = |i: usize| lines[i]["result"]["content"][0]["text"].as_str().unwrap().to_string();
@@ -239,7 +246,168 @@ fn hub_end_to_end() {
     assert!(tool_text(4).contains("\"status\": \"queued\""), "{}", tool_text(4));
     assert_eq!(lines[5]["result"]["isError"], true);
     assert!(tool_text(6).contains("requeued"), "{}", tool_text(6));
+    let waited: serde_json::Value = serde_json::from_str(&tool_text(7)).unwrap();
+    assert!(waited["events"].as_array().unwrap().iter().any(|e| e["data"]["text"] == "found the cause"), "{waited}");
     assert!(env.ok(b, u, &["roster"]).contains("free"));
 
+    clearance(&env, b, u, &sam_token, &open_token);
+    task_log(&env, b, u, &sam_token);
+    let followers = streaming(&env, b, u, &sam_token);
+
+    // Open streams do not hold up a graceful stop.
+    let mut server = server;
+    Command::new("kill").args(["-TERM", &server.0.id().to_string()]).status().unwrap();
+    let start = Instant::now();
+    while server.0.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(10), "cb serve did not stop with streams open");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(followers);
+
     drop(server);
+}
+
+/// Nothing above the caller's clearance is listed, shown, handed out, delivered or streamed.
+fn clearance(env: &Env, b: &Path, alex: &str, sam: &str, open: &str) {
+    let sam_base = tempfile::tempdir().unwrap();
+    let sb = sam_base.path();
+    fs::write(sb.join("config.yaml"), "version: 1\n").unwrap();
+    fs::write(sb.join("config.local.yaml"), "node: box1\n").unwrap();
+    assert!(env.ok(sb, sam, &["whoami"]).contains("user:sam (clearance personal)"));
+    assert!(env.ok(sb, open, &["whoami"]).contains("node:box2 (clearance open)"));
+
+    env.ok(b, alex, &["work", "add", "Private matter", "--role", "vault", "--id", "secret-1", "--sensitivity", "private"]);
+    env.ok(b, alex, &["work", "add", "Everyday chore", "--role", "vault", "--id", "chore-1"]);
+    assert!(env
+        .fails(b, alex, &["work", "add", "x", "--role", "vault", "--sensitivity", "secret"])
+        .contains("must be open, personal or private"));
+
+    // list and show
+    let mine = env.ok(b, alex, &["work", "list", "--role", "vault"]);
+    assert!(mine.contains("secret-1") && mine.contains("chore-1"), "{mine}");
+    let theirs = env.ok(sb, sam, &["work", "list", "--role", "vault"]);
+    assert!(!theirs.contains("secret-1") && theirs.contains("chore-1"), "{theirs}");
+    assert!(env.ok(b, alex, &["work", "show", "secret-1"]).contains("sensitivity private"));
+    assert!(env.fails(sb, sam, &["work", "show", "secret-1"]).contains("no work secret-1"));
+    assert!(!env.ok(sb, open, &["work", "list", "--role", "vault"]).contains("chore-1"), "open clearance sees no personal work");
+    assert!(env.fails(sb, sam, &["work", "cancel", "secret-1"]).contains("no work secret-1"));
+
+    // next and claim
+    env.ok(b, alex, &["roster", "add", "vault"]);
+    assert!(env.ok(sb, sam, &["join", "--role", "vault"]).contains("Joined as vault."));
+    assert!(env.fails(sb, sam, &["work", "claim", "secret-1"]).contains("no work secret-1"));
+    assert!(env.ok(sb, sam, &["work", "next"]).contains("chore-1"));
+    assert!(env.ok(sb, sam, &["work", "next"]).contains("Nothing waiting"), "private work is never handed out");
+
+    // inbox: the private message stays waiting for someone cleared for it.
+    env.ok(b, alex, &["msg", "send", "role:vault", "the", "combination", "--sensitivity", "private"]);
+    env.ok(b, alex, &["msg", "send", "role:vault", "the", "chore", "list"]);
+    env.ok(b, alex, &["msg", "send", "role:vault", "about", "it", "--work", "secret-1"]);
+    assert!(env.ok(sb, sam, &["heartbeat"]).contains("1 message(s) waiting"));
+    let inbox = env.ok(sb, sam, &["msg", "inbox"]);
+    assert!(inbox.contains("the chore list") && !inbox.contains("combination") && !inbox.contains("about it"), "{inbox}");
+    assert!(env.ok(sb, sam, &["msg", "inbox"]).contains("No messages"));
+    env.ok(sb, sam, &["leave"]);
+
+    // events: a private log, and the private work's own events, are hidden.
+    env.ok(b, alex, &["log", "--task", "base-1", "--sensitivity", "private", "the", "secret", "note"]);
+    env.ok(b, alex, &["log", "--work", "secret-1", "worked", "on", "it"]);
+    let all = env.ok(b, alex, &["events", "--limit", "200"]);
+    assert!(all.contains("secret note") && all.contains("worked on it") && all.contains("work=secret-1"), "{all}");
+    let some = env.ok(sb, sam, &["events", "--limit", "200"]);
+    assert!(!some.contains("secret note") && !some.contains("worked on it") && !some.contains("secret-1"), "{some}");
+    assert!(some.contains("chore-1"), "{some}");
+}
+
+/// The hub renders a task's log; `cb task log --write` puts it in the task folder, idempotently.
+fn task_log(env: &Env, b: &Path, alex: &str, sam: &str) {
+    let folder = b.join("data/projects/base/tasks/base-1");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("base-1.md"),
+        "---\nid: base-1\ntype: task\ntitle: A task\nproject: \"[[base]]\"\nstatus: active\ncreated: 2026-01-01\nupdated: 2026-01-01\n---\n\nBody.\n",
+    )
+    .unwrap();
+    let printed = env.ok(b, alex, &["task", "log", "base-1"]);
+    assert!(printed.starts_with("---\nid: base-1-log\ntype: log\n"), "{printed}");
+    assert!(printed.contains("task: \"[[base-1]]\"") && printed.contains("sensitivity: personal"), "{printed}");
+    assert!(printed.contains("| base-99 | queued | Fix the parser |"), "{printed}");
+    assert!(
+        printed.contains("`work.claimed` **base-99**")
+            && printed.contains("`work.queued` **base-99** user:alex: queued \"Fix the parser\" for builder")
+    );
+    assert!(!printed.contains("secret note"), "a personal task's log leaves out private events, even for alex: {printed}");
+    assert!(!printed.contains("found the cause"), "events of other work stay out: {printed}");
+
+    assert!(env.ok(b, alex, &["task", "log", "base-1", "--write"]).contains("Wrote data/projects/base/tasks/base-1/log.md"));
+    let written = fs::read_to_string(folder.join("log.md")).unwrap();
+    assert_eq!(written.trim_end(), printed.trim_end());
+    assert!(env.ok(b, alex, &["task", "log", "base-1", "--write"]).contains("is up to date"), "rewriting changes nothing");
+    assert!(env.ok(b, alex, &["task", "log", "base-99", "--write"]).contains("is up to date"), "a work id finds its task");
+    let lint = env.ok(b, alex, &["lint"]);
+    assert!(!lint.contains("log.md"), "the log is a clean entry: {lint}");
+
+    // A private task: alex's log includes the private note; sam's is capped and says so.
+    fs::write(
+        folder.join("base-1.md"),
+        "---\nid: base-1\ntype: task\ntitle: A task\nproject: \"[[base]]\"\nstatus: active\ncreated: 2026-01-01\nupdated: 2026-01-01\nsensitivity: private\n---\n",
+    )
+    .unwrap();
+    assert!(env.ok(b, alex, &["task", "log", "base-1"]).contains("the secret note"));
+    let capped = env.ok(b, sam, &["task", "log", "base-1"]);
+    assert!(!capped.contains("secret note") && capped.contains("may be missing events"), "{capped}");
+    assert!(env.fails(b, alex, &["task", "log", "nope-1", "--write"]).contains("no task folder for nope-1"));
+}
+
+/// `cb events --follow` streams: catch-up, then live events, filtered by clearance.
+fn streaming(env: &Env, b: &Path, alex: &str, sam: &str) -> (Server, Server) {
+    use std::io::BufRead;
+    use std::sync::mpsc;
+    let follow = |token: &str| {
+        let mut child = env
+            .cmd(b, token, &["events", "--follow", "--kind", "log.stream", "--limit", "5"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tx, rx) = mpsc::channel::<String>();
+        let out = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        (Server(child), rx)
+    };
+    let wait_for = |rx: &mpsc::Receiver<String>, want: &str| -> Vec<String> {
+        let mut seen = Vec::new();
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if let Ok(l) = rx.recv_timeout(Duration::from_millis(200)) {
+                let done = l.contains(want);
+                seen.push(l);
+                if done {
+                    return seen;
+                }
+            }
+        }
+        panic!("never saw {want:?}; saw {seen:?}");
+    };
+    env.ok(b, alex, &["log", "--kind", "log.stream", "before", "following"]);
+    let (alex_follow, alex_rx) = follow(alex);
+    let (sam_follow, sam_rx) = follow(sam);
+    assert!(wait_for(&alex_rx, "before following").len() == 1, "catch-up prints the recent events first");
+    wait_for(&sam_rx, "before following");
+    std::thread::sleep(Duration::from_millis(500));
+    env.ok(b, alex, &["log", "--kind", "log.stream", "--sensitivity", "private", "live", "secret"]);
+    env.ok(b, alex, &["log", "--kind", "log.stream", "live", "news"]);
+    env.ok(b, alex, &["log", "--kind", "log.other", "not", "this", "kind"]);
+    env.ok(b, alex, &["log", "--kind", "log.stream", "last", "one"]);
+    let a = wait_for(&alex_rx, "last one").join("\n");
+    assert!(a.contains("live secret") && a.contains("live news") && !a.contains("not this kind"), "{a}");
+    let s = wait_for(&sam_rx, "last one").join("\n");
+    assert!(s.contains("live news") && !s.contains("live secret"), "streams respect clearance: {s}");
+    (alex_follow, sam_follow)
 }
