@@ -10,7 +10,9 @@ Status: 0.3, the hub core and the runner. `cb` finds a base, merges its settings
 and `cb serve` runs the hub: users, nodes, tokens, the roster, sessions with leases, work queues, events and
 messages in Postgres, with clearance on what each caller may see and live events streamed from Postgres `LISTEN`/`NOTIFY`,
 reached through an HTTP API, the `cb` commands and `cb mcp`. `cb task log` writes a task's `log.md` from its events, and
-`cb runner` starts a headless agent (`claude -p`) in a fresh worktree for queued work. Chat and Hermes adapters come next.
+`cb runner` starts a headless agent (`claude -p`) in a fresh worktree for queued work. `cb setup` points `cb` at the
+base from any folder and writes workspace instructions (`AGENTS.md`, `CLAUDE.md`) in the repos root, so a coding agent
+started in any project repo knows the base and its project (`cb help workspace`). Chat and Hermes adapters come next.
 
 ## Build and run
 
@@ -28,6 +30,7 @@ reached through an HTTP API, the `cb` commands and `cb mcp`. `cb task log` write
 - `crates/cb/`: the `cb` program (Rust).
 - `defaults/`: engine defaults built into `cb`: settings, the settings schema, and the default types.
 - `templates/starter/`: the generic base `cb init` creates.
+- `templates/workspace/`: the workspace instructions `cb setup` writes in the repos root.
 - `crates/cb/migrations/`: the hub's database schema, applied by `cb hub migrate`.
 - `deploy/systemd/`: service units, such as `cb-serve.service`.
 - `docs/`: one page per feature, shown by `cb help <topic>`.

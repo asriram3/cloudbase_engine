@@ -1,4 +1,5 @@
-//! Finding the base: `--base`, then `CLOUDBASE_DIR`, then an upward search for its `config.yaml`.
+//! Finding the base: `--base`, then `CLOUDBASE_DIR`, then an upward search for its `config.yaml`,
+//! then the pointer file `cb setup` writes (`$XDG_CONFIG_HOME/cloudbase/base`).
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ pub enum FoundBy {
     Flag,
     Env,
     Search,
+    Pointer,
 }
 
 impl FoundBy {
@@ -19,6 +21,7 @@ impl FoundBy {
             FoundBy::Flag => "the --base flag",
             FoundBy::Env => "CLOUDBASE_DIR",
             FoundBy::Search => "searching upward from the current folder",
+            FoundBy::Pointer => "this machine's pointer file (written by cb setup)",
         }
     }
 }
@@ -30,6 +33,22 @@ pub fn is_base(dir: &Path) -> bool {
         Ok(serde_yaml::Value::Mapping(m)) => m.contains_key("version"),
         _ => false,
     }
+}
+
+/// `$XDG_CONFIG_HOME/cloudbase/base`, or `~/.config/cloudbase/base`: one line, the base's absolute path.
+pub fn pointer_path() -> Option<PathBuf> {
+    let dir = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(std::env::var_os("HOME").filter(|v| !v.is_empty())?).join(".config"),
+    };
+    Some(dir.join("cloudbase").join("base"))
+}
+
+/// The folder the pointer file names, if there is a pointer file.
+pub fn read_pointer() -> Option<PathBuf> {
+    let text = std::fs::read_to_string(pointer_path()?).ok()?;
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'))?;
+    Some(PathBuf::from(line))
 }
 
 pub fn find(flag: Option<&Path>) -> Result<(PathBuf, FoundBy)> {
@@ -45,9 +64,17 @@ pub fn find(flag: Option<&Path>) -> Result<(PathBuf, FoundBy)> {
             return Ok((dir.to_path_buf(), FoundBy::Search));
         }
     }
+    let pointer = match (pointer_path(), read_pointer()) {
+        (Some(file), Some(dir)) => match check(&dir, FoundBy::Pointer) {
+            Ok(found) => return Ok(found),
+            Err(e) => format!("\nThe pointer file {} is stale: {e:#}. Rerun `cb setup` in the base.", file.display()),
+        },
+        _ => String::new(),
+    };
     bail!(
-        "no base found: no folder from {} upward has a config.yaml with a `version` key.\n\
-         Run inside a base, pass --base <dir>, set CLOUDBASE_DIR, or create one with `cb init <dir>`.",
+        "no base found: no folder from {} upward has a config.yaml with a `version` key, and this machine has no \
+         pointer to one.{pointer}\n\
+         Run inside a base, pass --base <dir>, set CLOUDBASE_DIR, run `cb setup` in the base once, or create one with `cb init <dir>`.",
         cwd.display()
     )
 }

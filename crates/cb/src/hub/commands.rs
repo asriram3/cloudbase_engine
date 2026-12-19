@@ -209,7 +209,12 @@ fn renew(c: &Client, cfg: &Config, sid: &str) -> Result<()> {
 pub fn join(cfg: &Config, a: JoinArgs) -> Result<()> {
     let c = Client::from_config(cfg)?;
     if let Some(old) = client::load_session(cfg) {
-        bail!("this base already has session {} on {}; `cb leave` first", old.session, old.instance);
+        bail!(
+            "this folder already has session {} on {} (saved in {}); `cb leave` first",
+            old.session,
+            old.instance,
+            crate::util::tilde(&client::session_path(cfg))
+        );
     }
     let node = a.node.or_else(|| cfg.get_str("node"));
     let body = json!({
