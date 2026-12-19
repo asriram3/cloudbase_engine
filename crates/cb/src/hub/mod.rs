@@ -10,6 +10,7 @@ pub mod commands;
 pub mod mcp;
 pub mod serve;
 pub mod store;
+pub mod stream;
 
 use crate::config::Config;
 use anyhow::{bail, Context, Result};

@@ -63,6 +63,44 @@ impl Actor {
     pub fn label(&self) -> String {
         format!("{}:{}", self.kind, self.id)
     }
+
+    /// The sensitivities this actor may read: everything up to its clearance.
+    pub fn readable(&self) -> Vec<String> {
+        readable_up_to(&self.clearance)
+    }
+
+    pub fn may_read(&self, sensitivity: &str) -> bool {
+        level(sensitivity) <= level(&self.clearance)
+    }
+}
+
+pub const LEVELS: [&str; 3] = ["open", "personal", "private"];
+pub const DEFAULT_SENSITIVITY: &str = "personal";
+
+/// open 0, personal 1, private 2; anything unknown counts as private, so it is never shown by mistake.
+pub fn level(s: &str) -> usize {
+    LEVELS.iter().position(|l| *l == s).unwrap_or(LEVELS.len() - 1)
+}
+
+pub fn readable_up_to(clearance: &str) -> Vec<String> {
+    LEVELS[..=level(clearance)].iter().map(|s| s.to_string()).collect()
+}
+
+/// The higher of two sensitivities.
+pub fn higher<'a>(a: &'a str, b: &'a str) -> &'a str {
+    if level(a) >= level(b) {
+        a
+    } else {
+        b
+    }
+}
+
+fn check_sensitivity(s: Option<&str>) -> HResult<String> {
+    match s {
+        None => Ok(DEFAULT_SENSITIVITY.into()),
+        Some(s) if LEVELS.contains(&s) => Ok(s.into()),
+        Some(s) => Err(bad(format!("sensitivity {s:?} must be open, personal or private"))),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -126,6 +164,7 @@ pub struct Work {
     pub created_by: String,
     pub created: DateTime<Utc>,
     pub updated: DateTime<Utc>,
+    pub sensitivity: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -139,6 +178,7 @@ pub struct Event {
     pub work: Option<String>,
     pub task: Option<String>,
     pub data: Value,
+    pub sensitivity: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -150,6 +190,7 @@ pub struct Message {
     pub to_id: String,
     pub body: String,
     pub work: Option<String>,
+    pub sensitivity: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -174,6 +215,8 @@ pub struct NewWork {
     pub project: Option<String>,
     pub task: Option<String>,
     pub priority: Option<i32>,
+    /// open, personal (default) or private.
+    pub sensitivity: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -181,6 +224,8 @@ pub struct WorkFilter {
     pub status: Option<String>,
     pub role: Option<String>,
     pub session: Option<String>,
+    /// Only work that belongs to this task.
+    pub task: Option<String>,
     pub limit: Option<i64>,
 }
 
@@ -192,6 +237,8 @@ pub struct NewEvent {
     pub task: Option<String>,
     pub text: Option<String>,
     pub data: Option<Value>,
+    /// Raises the event's sensitivity above that of its work.
+    pub sensitivity: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -209,11 +256,13 @@ pub struct NewMessage {
     pub body: String,
     pub session: Option<String>,
     pub work: Option<String>,
+    pub sensitivity: Option<String>,
 }
 
-const WORK_COLS: &str = "id, kind, title, role, instance, project, task, priority, status, session, result, created_by, created, updated";
-const EVENT_COLS: &str = "id, at, kind, actor, instance, session, work, task, data";
-const MESSAGE_COLS: &str = "id, at, sender, to_kind, to_id, body, work";
+const WORK_COLS: &str =
+    "id, kind, title, role, instance, project, task, priority, status, session, result, created_by, created, updated, sensitivity";
+pub(crate) const EVENT_COLS: &str = "id, at, kind, actor, instance, session, work, task, data, sensitivity";
+const MESSAGE_COLS: &str = "id, at, sender, to_kind, to_id, body, work, sensitivity";
 
 #[derive(Clone)]
 pub struct Store {
@@ -245,11 +294,12 @@ impl Store {
                 Ok(Actor { kind, id, admin, clearance })
             }
             _ => {
-                let n = sqlx::query("update nodes set last_seen = now() where id = $1").bind(&id).execute(&self.pool).await?;
-                if n.rows_affected() == 0 {
-                    return Err(HubError::Unauthorized(format!("token's node {id} no longer exists")));
-                }
-                Ok(Actor { kind, id, admin: false, clearance: "personal".into() })
+                let n: Option<(String,)> = sqlx::query_as("update nodes set last_seen = now() where id = $1 returning clearance")
+                    .bind(&id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+                let (clearance,) = n.ok_or_else(|| HubError::Unauthorized(format!("token's node {id} no longer exists")))?;
+                Ok(Actor { kind, id, admin: false, clearance })
             }
         }
     }
@@ -268,7 +318,8 @@ impl Store {
         .await?;
         for (sid, inst) in &lapsed {
             let freed = requeue(&mut tx, sid).await?;
-            event(&mut tx, "session.lapsed", "hub", Some(inst), Some(sid), None, None, json!({ "requeued": freed })).await?;
+            event(&mut tx, "session.lapsed", "hub", Some(inst), Some(sid), None, None, json!({ "requeued": freed }), DEFAULT_SENSITIVITY)
+                .await?;
         }
         tx.commit().await?;
         Ok(lapsed.into_iter().map(|(s, _)| s).collect())
@@ -315,21 +366,24 @@ impl Store {
             None,
             None,
             json!({ "role": role, "runtime": runtime, "node": node }),
+            DEFAULT_SENSITIVITY,
         )
         .await?;
         tx.commit().await?;
         Ok(inst)
     }
 
-    pub async fn roster(&self) -> HResult<Vec<RosterRow>> {
+    pub async fn roster(&self, actor: &Actor) -> HResult<Vec<RosterRow>> {
         self.sweep().await?;
         Ok(sqlx::query_as(
             "select i.id, i.role, i.runtime, i.node, s.id as session, s.owner_kind || ':' || s.owner as owner, s.client,
                     s.heartbeat, s.lease_until,
-                    (select count(*) from messages m where m.read_at is null and m.to_kind = 'instance' and m.to_id = i.id) as unread
+                    (select count(*) from messages m where m.read_at is null and m.to_kind = 'instance' and m.to_id = i.id
+                       and m.sensitivity = any($1)) as unread
              from instances i left join sessions s on s.instance = i.id and s.ended is null
              where i.retired is null order by i.role, i.node, i.id",
         )
+        .bind(actor.readable())
         .fetch_all(&self.pool)
         .await?)
     }
@@ -410,7 +464,18 @@ impl Store {
         .bind(self.lease)
         .fetch_one(&mut *tx)
         .await?;
-        event(&mut tx, "session.started", &actor.label(), Some(&inst.id), Some(&sid), None, None, json!({ "client": req.client })).await?;
+        event(
+            &mut tx,
+            "session.started",
+            &actor.label(),
+            Some(&inst.id),
+            Some(&sid),
+            None,
+            None,
+            json!({ "client": req.client }),
+            DEFAULT_SENSITIVITY,
+        )
+        .await?;
         tx.commit().await?;
         Ok(SessionInfo {
             session: sid,
@@ -454,7 +519,7 @@ impl Store {
                 .bind(self.lease)
                 .fetch_one(&self.pool)
                 .await?;
-        let unread = self.unread(&s).await?;
+        let unread = self.unread(actor, &s).await?;
         Ok(json!({ "session": sid, "instance": s.instance, "lease_until": lease_until, "unread": unread }))
     }
 
@@ -466,7 +531,18 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         let freed = requeue(&mut tx, sid).await?;
-        event(&mut tx, "session.ended", &actor.label(), Some(&s.instance), Some(sid), None, None, json!({ "requeued": freed })).await?;
+        event(
+            &mut tx,
+            "session.ended",
+            &actor.label(),
+            Some(&s.instance),
+            Some(sid),
+            None,
+            None,
+            json!({ "requeued": freed }),
+            DEFAULT_SENSITIVITY,
+        )
+        .await?;
         tx.commit().await?;
         Ok(json!({ "session": sid, "instance": s.instance, "requeued": freed }))
     }
@@ -498,10 +574,17 @@ impl Store {
         if !valid_id(&role) {
             return Err(bad(format!("role {role:?} must be lowercase letters, digits and dashes")));
         }
+        if let Some(t) = &req.task {
+            if !valid_id(t) {
+                return Err(bad(format!("task {t:?} must be a task id such as base-1")));
+            }
+        }
+        // Anyone may queue work above their own clearance; they just cannot read it back.
+        let sensitivity = check_sensitivity(req.sensitivity.as_deref())?;
         let mut tx = self.pool.begin().await?;
         let w: Work = sqlx::query_as(&format!(
-            "insert into work (id, kind, title, role, instance, project, task, priority, created_by)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9) on conflict (id) do nothing returning {WORK_COLS}"
+            "insert into work (id, kind, title, role, instance, project, task, priority, created_by, sensitivity)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) on conflict (id) do nothing returning {WORK_COLS}"
         ))
         .bind(&id)
         .bind(&kind)
@@ -512,6 +595,7 @@ impl Store {
         .bind(&req.task)
         .bind(req.priority.unwrap_or(0))
         .bind(actor.label())
+        .bind(&sensitivity)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| match &e {
@@ -530,13 +614,14 @@ impl Store {
             Some(&w.id),
             w.task.as_deref(),
             json!({ "title": w.title, "role": w.role }),
+            &w.sensitivity,
         )
         .await?;
         tx.commit().await?;
         Ok(w)
     }
 
-    pub async fn list_work(&self, f: WorkFilter) -> HResult<Vec<Work>> {
+    pub async fn list_work(&self, actor: &Actor, f: WorkFilter) -> HResult<Vec<Work>> {
         self.sweep().await?;
         let status = f.status.unwrap_or_else(|| "open".into());
         let statuses: Vec<String> = match status.as_str() {
@@ -546,22 +631,28 @@ impl Store {
         };
         Ok(sqlx::query_as(&format!(
             "select {WORK_COLS} from work where status = any($1) and ($2::text is null or role = $2) and ($3::text is null or session = $3)
+               and ($5::text is null or task = $5 or (kind = 'task' and id = $5)) and sensitivity = any($6)
              order by status = 'claimed' desc, priority desc, created limit $4"
         ))
         .bind(&statuses)
         .bind(&f.role)
         .bind(&f.session)
         .bind(f.limit.unwrap_or(100).clamp(1, 1000))
+        .bind(&f.task)
+        .bind(actor.readable())
         .fetch_all(&self.pool)
         .await?)
     }
 
-    pub async fn get_work(&self, id: &str) -> HResult<Work> {
-        sqlx::query_as(&format!("select {WORK_COLS} from work where id = $1"))
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or_else(|| HubError::NotFound(format!("no work {id}")))
+    /// One piece of work. Work above the actor's clearance is reported as missing, so its existence
+    /// and title stay hidden.
+    pub async fn get_work(&self, actor: &Actor, id: &str) -> HResult<Work> {
+        let w: Option<Work> =
+            sqlx::query_as(&format!("select {WORK_COLS} from work where id = $1")).bind(id).fetch_optional(&self.pool).await?;
+        match w {
+            Some(w) if actor.may_read(&w.sensitivity) => Ok(w),
+            _ => Err(HubError::NotFound(format!("no work {id}"))),
+        }
     }
 
     /// Claims the best waiting work for the session: assigned to its slot first, then its role's queue.
@@ -572,16 +663,29 @@ impl Store {
         let w: Option<Work> = sqlx::query_as(&format!(
             "update work set status = 'claimed', session = $1, updated = now()
              where id = (select id from work where status = 'queued' and (instance = $2 or (instance is null and role = $3))
+                           and sensitivity = any($4)
                          order by instance is not null desc, priority desc, created limit 1 for update skip locked)
              returning {WORK_COLS}"
         ))
         .bind(sid)
         .bind(&s.instance)
         .bind(&s.role)
+        .bind(actor.readable())
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(w) = &w {
-            event(&mut tx, "work.claimed", &s.instance, Some(&s.instance), Some(sid), Some(&w.id), w.task.as_deref(), json!({})).await?;
+            event(
+                &mut tx,
+                "work.claimed",
+                &s.instance,
+                Some(&s.instance),
+                Some(sid),
+                Some(&w.id),
+                w.task.as_deref(),
+                json!({}),
+                &w.sensitivity,
+            )
+            .await?;
         }
         tx.commit().await?;
         Ok(w)
@@ -595,6 +699,7 @@ impl Store {
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?
+            .filter(|w: &Work| actor.may_read(&w.sensitivity))
             .ok_or_else(|| HubError::NotFound(format!("no work {id}")))?;
         if cur.status != "queued" {
             let by = cur.session.map(|s| format!(" by {s}")).unwrap_or_default();
@@ -612,7 +717,8 @@ impl Store {
         .bind(sid)
         .fetch_one(&mut *tx)
         .await?;
-        event(&mut tx, "work.claimed", &s.instance, Some(&s.instance), Some(sid), Some(id), w.task.as_deref(), json!({})).await?;
+        event(&mut tx, "work.claimed", &s.instance, Some(&s.instance), Some(sid), Some(id), w.task.as_deref(), json!({}), &w.sensitivity)
+            .await?;
         tx.commit().await?;
         Ok(w)
     }
@@ -643,13 +749,24 @@ impl Store {
             "done" => "work.done",
             _ => "work.failed",
         };
-        event(&mut tx, kind, &s.instance, Some(&s.instance), Some(sid), Some(id), w.task.as_deref(), json!({ "result": result })).await?;
+        event(
+            &mut tx,
+            kind,
+            &s.instance,
+            Some(&s.instance),
+            Some(sid),
+            Some(id),
+            w.task.as_deref(),
+            json!({ "result": result }),
+            &w.sensitivity,
+        )
+        .await?;
         tx.commit().await?;
         Ok(w)
     }
 
     pub async fn cancel_work(&self, actor: &Actor, id: &str) -> HResult<Work> {
-        let cur = self.get_work(id).await?;
+        let cur = self.get_work(actor, id).await?;
         if !actor.admin && cur.created_by != actor.label() {
             return Err(HubError::Forbidden(format!("only {} or an admin may cancel {id}", cur.created_by)));
         }
@@ -661,7 +778,7 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| HubError::Conflict(format!("work {id} is already {}", cur.status)))?;
-        event(&mut tx, "work.cancelled", &actor.label(), None, None, Some(id), w.task.as_deref(), json!({})).await?;
+        event(&mut tx, "work.cancelled", &actor.label(), None, None, Some(id), w.task.as_deref(), json!({}), &w.sensitivity).await?;
         tx.commit().await?;
         Ok(w)
     }
@@ -693,12 +810,17 @@ impl Store {
                 }
             }
         }
+        // The event is at least as sensitive as its work, and takes the work's task when none is named.
         let mut task = req.task.clone();
-        if task.is_none() {
-            if let Some(w) = &work {
-                let t: Option<(Option<String>,)> =
-                    sqlx::query_as("select task from work where id = $1").bind(w).fetch_optional(&self.pool).await?;
-                task = t.and_then(|t| t.0);
+        let mut sensitivity = check_sensitivity(req.sensitivity.as_deref())?;
+        if let Some(w) = &work {
+            let t: Option<(Option<String>, String)> =
+                sqlx::query_as("select task, sensitivity from work where id = $1").bind(w).fetch_optional(&self.pool).await?;
+            if let Some((t, sens)) = t {
+                if task.is_none() {
+                    task = t;
+                }
+                sensitivity = higher(&sensitivity, &sens).to_string();
             }
         }
         let mut data = req.data.clone().unwrap_or_else(|| json!({}));
@@ -709,25 +831,31 @@ impl Store {
             data["text"] = json!(t);
         }
         let mut tx = self.pool.begin().await?;
-        let e = event(&mut tx, &kind, &actor_label, instance.as_deref(), req.session.as_deref(), work.as_deref(), task.as_deref(), data)
-            .await?;
+        let e = event(
+            &mut tx,
+            &kind,
+            &actor_label,
+            instance.as_deref(),
+            req.session.as_deref(),
+            work.as_deref(),
+            task.as_deref(),
+            data,
+            &sensitivity,
+        )
+        .await?;
         tx.commit().await?;
         Ok(e)
     }
 
-    pub async fn events(&self, f: EventFilter) -> HResult<Vec<Event>> {
+    /// Events up to the actor's clearance.
+    pub async fn events(&self, actor: &Actor, f: EventFilter) -> HResult<Vec<Event>> {
         let limit = f.limit.unwrap_or(50).clamp(1, 1000);
-        // A kind ending in .* (or a bare family such as "work") matches the whole family.
-        let (kind_eq, kind_prefix) = match f.kind.as_deref() {
-            Some(k) if k.ends_with(".*") => (None, Some(format!("{}.", &k[..k.len() - 2]))),
-            Some(k) => (Some(k.to_string()), Some(format!("{k}."))),
-            None => (None, None),
-        };
+        let (kind_eq, kind_prefix) = kind_parts(f.kind.as_deref());
         let mut rows: Vec<Event> = sqlx::query_as(&format!(
             "select {EVENT_COLS} from events
              where ($1::bigint is null or id > $1)
                and ($2::text is null and $3::text is null or kind = $2 or starts_with(kind, $3))
-               and ($4::text is null or work = $4) and ($5::text is null or task = $5)
+               and ($4::text is null or work = $4) and ($5::text is null or task = $5) and sensitivity = any($7)
              order by case when $1::bigint is null then -id else id end limit $6"
         ))
         .bind(f.since)
@@ -736,6 +864,7 @@ impl Store {
         .bind(&f.work)
         .bind(&f.task)
         .bind(limit)
+        .bind(actor.readable())
         .fetch_all(&self.pool)
         .await?;
         if f.since.is_none() {
@@ -751,19 +880,29 @@ impl Store {
             return Err(bad("the message is empty"));
         }
         let (to_kind, to_id) = self.resolve_recipient(&req.to).await?;
+        // A message about work is at least as sensitive as the work.
+        let mut sensitivity = check_sensitivity(req.sensitivity.as_deref())?;
+        if let Some(w) = &req.work {
+            let ws: Option<(String,)> =
+                sqlx::query_as("select sensitivity from work where id = $1").bind(w).fetch_optional(&self.pool).await?;
+            if let Some((ws,)) = ws {
+                sensitivity = higher(&sensitivity, &ws).to_string();
+            }
+        }
         let sender = match &req.session {
             Some(sid) => self.session(actor, sid).await?.instance,
             None => actor.label(),
         };
         let mut tx = self.pool.begin().await?;
         let m: Message = sqlx::query_as(&format!(
-            "insert into messages (sender, to_kind, to_id, body, work) values ($1, $2, $3, $4, $5) returning {MESSAGE_COLS}"
+            "insert into messages (sender, to_kind, to_id, body, work, sensitivity) values ($1, $2, $3, $4, $5, $6) returning {MESSAGE_COLS}"
         ))
         .bind(&sender)
         .bind(&to_kind)
         .bind(&to_id)
         .bind(req.body.trim())
         .bind(&req.work)
+        .bind(&sensitivity)
         .fetch_one(&mut *tx)
         .await?;
         let task = if to_kind == "task" { Some(to_id.as_str()) } else { None };
@@ -776,6 +915,7 @@ impl Store {
             req.work.as_deref(),
             task,
             json!({ "message": m.id, "to": format!("{to_kind}:{to_id}") }),
+            &m.sensitivity,
         )
         .await?;
         tx.commit().await?;
@@ -808,24 +948,26 @@ impl Store {
         Ok(("task".into(), to.into()))
     }
 
-    const INBOX_WHERE: &'static str = "read_at is null and (
+    const INBOX_WHERE: &'static str = "read_at is null and sensitivity = any($4) and (
             (to_kind = 'instance' and to_id = $1)
          or (to_kind = 'role' and to_id = $2)
          or (to_kind = 'task' and to_id in (select id from work where session = $3 and status = 'claimed'
                                             union select task from work where session = $3 and status = 'claimed' and task is not null)))";
 
-    async fn unread(&self, s: &SessionRow) -> HResult<i64> {
+    async fn unread(&self, actor: &Actor, s: &SessionRow) -> HResult<i64> {
         let (n,): (i64,) = sqlx::query_as(&format!("select count(*) from messages where {}", Self::INBOX_WHERE))
             .bind(&s.instance)
             .bind(&s.role)
             .bind(&s.id)
+            .bind(actor.readable())
             .fetch_one(&self.pool)
             .await?;
         Ok(n)
     }
 
     /// Waiting messages for the session's slot, its role and the work it holds. Reading marks them read
-    /// (so a message to a role reaches one instance), unless `peek`.
+    /// (so a message to a role reaches one instance), unless `peek`. Messages above the actor's
+    /// clearance stay waiting for a reader who may see them.
     pub async fn inbox(&self, actor: &Actor, sid: &str, peek: bool) -> HResult<Vec<Message>> {
         let s = self.session(actor, sid).await?;
         let sql = if peek {
@@ -837,9 +979,149 @@ impl Store {
                 Self::INBOX_WHERE
             )
         };
-        let mut rows: Vec<Message> = sqlx::query_as(&sql).bind(&s.instance).bind(&s.role).bind(&s.id).fetch_all(&self.pool).await?;
+        let mut rows: Vec<Message> =
+            sqlx::query_as(&sql).bind(&s.instance).bind(&s.role).bind(&s.id).bind(actor.readable()).fetch_all(&self.pool).await?;
         rows.sort_by_key(|m| m.id);
         Ok(rows)
+    }
+}
+
+/// A task's log.md, rendered by the hub from its events.
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskLog {
+    pub task: String,
+    /// The sensitivity the log is labelled with, and the highest it includes.
+    pub sensitivity: String,
+    /// True when the caller's clearance is below `sensitivity`, so some events may be missing.
+    pub capped: bool,
+    pub events: usize,
+    pub last_event: Option<i64>,
+    pub markdown: String,
+}
+
+impl Store {
+    /// Renders the log of a task: every event naming the task, or naming work that belongs to it
+    /// (work whose `task` is the task, or work of kind `task` whose id is the task's id). Only events
+    /// up to both the caller's clearance and `sensitivity` (the task's own, default personal) are
+    /// included. The output depends only on the events, so rendering again changes nothing.
+    pub async fn task_log(&self, actor: &Actor, task: &str, sensitivity: Option<&str>) -> HResult<TaskLog> {
+        if !valid_id(task) {
+            return Err(bad(format!("task {task:?} must be a task id such as base-1")));
+        }
+        let label = check_sensitivity(sensitivity)?;
+        let cap = if level(&actor.clearance) < level(&label) { actor.clearance.clone() } else { label.clone() };
+        let allowed = readable_up_to(&cap);
+        let work: Vec<(String, String, String)> = sqlx::query_as(
+            "select id, status, title from work where (task = $1 or (kind = 'task' and id = $1)) and sensitivity = any($2) order by created, id",
+        )
+        .bind(task)
+        .bind(&allowed)
+        .fetch_all(&self.pool)
+        .await?;
+        let events: Vec<Event> = sqlx::query_as(&format!(
+            "select {EVENT_COLS} from events
+             where (task = $1 or work in (select id from work where task = $1 or (kind = 'task' and id = $1))) and sensitivity = any($2)
+             order by id"
+        ))
+        .bind(task)
+        .bind(&allowed)
+        .fetch_all(&self.pool)
+        .await?;
+        let message_ids: Vec<i64> =
+            events.iter().filter(|e| e.kind == "message.sent").filter_map(|e| e.data.get("message").and_then(Value::as_i64)).collect();
+        let bodies: Vec<(i64, String)> = sqlx::query_as("select id, body from messages where id = any($1) and sensitivity = any($2)")
+            .bind(&message_ids)
+            .bind(&allowed)
+            .fetch_all(&self.pool)
+            .await?;
+        let bodies: std::collections::HashMap<i64, String> = bodies.into_iter().collect();
+        Ok(TaskLog {
+            task: task.to_string(),
+            capped: cap != label,
+            events: events.len(),
+            last_event: events.last().map(|e| e.id),
+            markdown: render_log(task, &label, &work, &events, &bodies),
+            sensitivity: label,
+        })
+    }
+}
+
+fn render_log(
+    task: &str,
+    sensitivity: &str,
+    work: &[(String, String, String)],
+    events: &[Event],
+    bodies: &std::collections::HashMap<i64, String>,
+) -> String {
+    use std::fmt::Write;
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let created = events.first().map(|e| e.at.format("%Y-%m-%d").to_string()).unwrap_or_else(|| today.clone());
+    let updated = events.last().map(|e| e.at.format("%Y-%m-%d").to_string()).unwrap_or(today);
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "---\nid: {task}-log\ntype: log\ntitle: {task} log\ntask: \"[[{task}]]\"\ncreated: {created}\nupdated: {updated}\nsensitivity: {sensitivity}\n---\n\n"
+    );
+    let _ = write!(
+        out,
+        "# {task} log\n\nWritten by the hub from its events: do not edit by hand. Refresh it with `cb task log {task} --write`. Times are UTC.\n"
+    );
+    if !work.is_empty() {
+        out.push_str("\n## Work\n\n| Work | Status | Title |\n|---|---|---|\n");
+        for (id, status, title) in work {
+            let _ = writeln!(out, "| {id} | {status} | {} |", title.replace('|', "\\|"));
+        }
+    }
+    if events.is_empty() {
+        out.push_str("\nNo events yet.\n");
+    }
+    let mut day = String::new();
+    for e in events {
+        let d = e.at.format("%Y-%m-%d").to_string();
+        if d != day {
+            let _ = write!(out, "\n## {d}\n\n");
+            day = d;
+        }
+        let about = e.work.as_deref().map(|w| format!(" **{w}**")).unwrap_or_default();
+        let line = describe(e, bodies);
+        let line = if line.is_empty() { String::new() } else { format!(": {line}") };
+        // Continuation lines are indented so a multi-line note stays inside its list item.
+        let line = line.trim_end().replace('\n', "\n  ");
+        let _ = writeln!(out, "- {} `{}`{about} {}{line}", e.at.format("%H:%M:%S"), e.kind, e.actor);
+    }
+    out
+}
+
+/// One event in words, for the log.
+fn describe(e: &Event, bodies: &std::collections::HashMap<i64, String>) -> String {
+    let get = |k: &str| e.data.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    match e.kind.as_str() {
+        "work.queued" => format!("queued \"{}\" for {}", get("title"), get("role")),
+        "work.claimed" => "claimed".into(),
+        "work.released" => "released back to the queue".into(),
+        "work.cancelled" => "cancelled".into(),
+        "work.done" | "work.failed" => get("result"),
+        "message.sent" => {
+            let id = e.data.get("message").and_then(Value::as_i64).unwrap_or(0);
+            match bodies.get(&id) {
+                Some(b) => format!("to {}: {b}", get("to")),
+                None => format!("to {}", get("to")),
+            }
+        }
+        _ => {
+            let mut rest = e.data.clone();
+            let text = get("text");
+            if let Value::Object(m) = &mut rest {
+                m.remove("text");
+                m.retain(|_, v| !v.is_null());
+            }
+            let rest = match &rest {
+                Value::Object(m) if m.is_empty() => String::new(),
+                Value::Object(_) => rest.to_string(),
+                _ => String::new(),
+            };
+            [text, rest].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ")
+        }
     }
 }
 
@@ -868,9 +1150,11 @@ async fn event(
     work: Option<&str>,
     task: Option<&str>,
     data: Value,
+    sensitivity: &str,
 ) -> HResult<Event> {
     Ok(sqlx::query_as(&format!(
-        "insert into events (kind, actor, instance, session, work, task, data) values ($1, $2, $3, $4, $5, $6, $7) returning {EVENT_COLS}"
+        "insert into events (kind, actor, instance, session, work, task, data, sensitivity)
+         values ($1, $2, $3, $4, $5, $6, $7, $8) returning {EVENT_COLS}"
     ))
     .bind(kind)
     .bind(actor)
@@ -879,6 +1163,45 @@ async fn event(
     .bind(work)
     .bind(task)
     .bind(data)
+    .bind(sensitivity)
     .fetch_one(&mut **tx)
     .await?)
+}
+
+/// A kind filter: `work.*` (or a bare family such as `work`) matches the family; returns (exact, prefix).
+fn kind_parts(kind: Option<&str>) -> (Option<String>, Option<String>) {
+    match kind {
+        Some(k) if k.ends_with(".*") => (None, Some(format!("{}.", &k[..k.len() - 2]))),
+        Some(k) => (Some(k.to_string()), Some(format!("{k}."))),
+        None => (None, None),
+    }
+}
+
+/// The same kind filter as `events`, for events already in hand (the live stream).
+pub fn kind_matches(filter: Option<&str>, kind: &str) -> bool {
+    match kind_parts(filter) {
+        (None, None) => true,
+        (eq, prefix) => eq.as_deref() == Some(kind) || prefix.is_some_and(|p| kind.starts_with(&p)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levels_and_kinds() {
+        assert_eq!(readable_up_to("open"), vec!["open"]);
+        assert_eq!(readable_up_to("personal"), vec!["open", "personal"]);
+        assert_eq!(readable_up_to("private").len(), 3);
+        assert_eq!(level("bogus"), 2, "an unknown sensitivity counts as private");
+        assert_eq!(higher("open", "private"), "private");
+        assert_eq!(higher("personal", "open"), "personal");
+        let a = Actor { kind: "user".into(), id: "x".into(), admin: true, clearance: "personal".into() };
+        assert!(a.may_read("personal") && !a.may_read("private"), "admin does not lift clearance");
+        assert!(kind_matches(None, "work.done"));
+        assert!(kind_matches(Some("work"), "work.done") && kind_matches(Some("work.*"), "work.done"));
+        assert!(kind_matches(Some("log"), "log") && !kind_matches(Some("log"), "logbook"));
+        assert!(!kind_matches(Some("work.*"), "work"));
+    }
 }

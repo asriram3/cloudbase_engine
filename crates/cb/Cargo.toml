@@ -26,6 +26,7 @@ serde_yaml = "0.9"
 sha2 = "0.11.3"
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "migrate", "json", "chrono", "macros"] }
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "signal", "time", "net"] }
+tokio-stream = "0.1.19"
 ureq = { version = "3", default-features = false, features = ["json"] }
 walkdir = "2"
 

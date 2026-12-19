@@ -55,6 +55,9 @@ pub enum WorkCmd {
         /// Only work this session holds.
         #[arg(long)]
         mine: bool,
+        /// Only work that belongs to this task.
+        #[arg(long)]
+        task: Option<String>,
     },
     /// Queue work for a role, or for one slot.
     Add {
@@ -76,6 +79,9 @@ pub enum WorkCmd {
         /// Higher goes first.
         #[arg(long)]
         priority: Option<i32>,
+        /// open, personal (default) or private: only callers cleared for it see the work.
+        #[arg(long)]
+        sensitivity: Option<String>,
     },
     /// Show one piece of work.
     Show { id: String },
@@ -116,6 +122,9 @@ pub struct LogArgs {
     /// Extra fields as a JSON object.
     #[arg(long)]
     pub data: Option<String>,
+    /// Raise the event above its work's sensitivity: open, personal or private.
+    #[arg(long)]
+    pub sensitivity: Option<String>,
     #[arg(long)]
     pub json: bool,
 }
@@ -128,6 +137,9 @@ pub enum MsgCmd {
         body: Vec<String>,
         #[arg(long)]
         work: Option<String>,
+        /// open, personal (default) or private; a message about work is at least as sensitive as the work.
+        #[arg(long)]
+        sensitivity: Option<String>,
     },
     /// Read waiting messages for this session's slot, role and held work.
     Inbox {
@@ -345,7 +357,7 @@ fn print_work_row(w: &Value) {
 
 fn print_work(w: &Value) {
     println!("{}: {}", s(w, "id"), s(w, "title"));
-    for k in ["kind", "status", "role", "instance", "project", "task", "session", "result", "created_by"] {
+    for k in ["kind", "status", "role", "instance", "project", "task", "sensitivity", "session", "result", "created_by"] {
         if !s(w, k).is_empty() {
             println!("  {k:<11} {}", s(w, k));
         }
@@ -362,8 +374,11 @@ pub fn work(cfg: &Config, cmd: WorkCmd, json_out: bool) -> Result<()> {
         c.post(&format!("/v1/work/{id}/finish"), &json!({ "session": sid, "outcome": outcome, "result": result }))
     };
     let v = match cmd {
-        WorkCmd::List { status, role, mine } => {
+        WorkCmd::List { status, role, mine, task } => {
             let mut q = Vec::new();
+            if let Some(t) = task {
+                q.push(("task", t));
+            }
             if let Some(st) = status {
                 q.push(("status", st));
             }
@@ -386,9 +401,10 @@ pub fn work(cfg: &Config, cmd: WorkCmd, json_out: bool) -> Result<()> {
             }
             return Ok(());
         }
-        WorkCmd::Add { title, role, instance, id, kind, project, task, priority } => c.post(
+        WorkCmd::Add { title, role, instance, id, kind, project, task, priority, sensitivity } => c.post(
             "/v1/work",
-            &json!({ "title": title, "role": role, "instance": instance, "id": id, "kind": kind, "project": project, "task": task, "priority": priority }),
+            &json!({ "title": title, "role": role, "instance": instance, "id": id, "kind": kind, "project": project, "task": task,
+                     "priority": priority, "sensitivity": sensitivity }),
         )?,
         WorkCmd::Show { id } => c.get(&format!("/v1/work/{id}"), &[])?,
         WorkCmd::Next => {
@@ -440,7 +456,8 @@ pub fn log(cfg: &Config, a: LogArgs) -> Result<()> {
     }
     let v = c.post(
         "/v1/events",
-        &json!({ "kind": a.kind, "session": session, "work": a.work, "task": a.task, "text": if text.is_empty() { None } else { Some(text) }, "data": data }),
+        &json!({ "kind": a.kind, "session": session, "work": a.work, "task": a.task, "text": if text.is_empty() { None } else { Some(text) },
+                 "data": data, "sensitivity": a.sensitivity }),
     )?;
     if a.json {
         return print_json(&v);
@@ -458,12 +475,15 @@ pub fn log(cfg: &Config, a: LogArgs) -> Result<()> {
 pub fn msg(cfg: &Config, cmd: MsgCmd, json_out: bool) -> Result<()> {
     let c = Client::from_config(cfg)?;
     match cmd {
-        MsgCmd::Send { to, body, work } => {
+        MsgCmd::Send { to, body, work, sensitivity } => {
             let session = client::current_session(cfg);
             if let Some(sid) = &session {
                 renew(&c, cfg, sid)?;
             }
-            let v = c.post("/v1/messages", &json!({ "to": to, "body": body.join(" "), "session": session, "work": work }))?;
+            let v = c.post(
+                "/v1/messages",
+                &json!({ "to": to, "body": body.join(" "), "session": session, "work": work, "sensitivity": sensitivity }),
+            )?;
             if json_out {
                 return print_json(&v);
             }
@@ -527,44 +547,136 @@ fn print_event(e: &Value) {
 
 pub fn events(cfg: &Config, a: EventsArgs) -> Result<()> {
     let c = Client::from_config(cfg)?;
-    let mut since = a.since;
-    let mut first = true;
-    loop {
-        let mut q = vec![("limit", a.limit.to_string())];
-        for (k, v) in [("kind", &a.kind), ("work", &a.work), ("task", &a.task)] {
-            if let Some(v) = v {
-                q.push((k, v.clone()));
+    let mut q = vec![("limit", a.limit.to_string())];
+    for (k, v) in [("kind", &a.kind), ("work", &a.work), ("task", &a.task)] {
+        if let Some(v) = v {
+            q.push((k, v.clone()));
+        }
+    }
+    if let Some(sn) = a.since {
+        q.push(("since", sn.to_string()));
+    }
+    let v = c.get("/v1/events", &q)?;
+    let rows = v.as_array().cloned().unwrap_or_default();
+    if a.json && !a.follow {
+        return print_json(&v);
+    }
+    let show = |e: &Value| {
+        if a.json {
+            println!("{e}");
+        } else {
+            print_event(e);
+        }
+    };
+    rows.iter().for_each(show);
+    if !a.follow {
+        if rows.is_empty() && !a.json {
+            println!("No events.");
+        }
+        return Ok(());
+    }
+    // Then follow live: streamed by the hub, or polled if it cannot stream.
+    let after = match rows.last().and_then(|e| e.get("id")).and_then(Value::as_i64) {
+        Some(id) => Some(id),
+        None => a.since,
+    };
+    let filter = client::StreamFilter { kind: a.kind.clone(), work: a.work.clone(), task: a.task.clone() };
+    client::follow_events(&c, after, &filter, |e| {
+        show(e);
+        Ok(client::Flow::Continue)
+    })
+}
+
+#[derive(Subcommand)]
+pub enum TaskCmd {
+    /// Render a task's log.md from the hub's events: print it, or --write it into the task's folder.
+    Log {
+        /// A task id such as base-1, or the id of a work item that belongs to a task.
+        task: String,
+        /// Write <task folder>/log.md, only if it changed.
+        #[arg(long)]
+        write: bool,
+    },
+}
+
+pub fn task(cfg: &Config, cmd: TaskCmd, json_out: bool) -> Result<()> {
+    match cmd {
+        TaskCmd::Log { task, write } => task_log(cfg, &task, write, json_out),
+    }
+}
+
+/// Where a task lives in the base: its folder and its sensitivity.
+fn find_task(cfg: &Config, id: &str) -> Option<(std::path::PathBuf, String)> {
+    let scan = crate::lint::scan(cfg);
+    let e = scan.entries.iter().find(|e| e.id() == Some(id) && e.type_name() == Some("task"))?;
+    let rel = std::path::Path::new(&e.rel);
+    // A task's main entry is tasks/<id>/<id>.md; a side quest is one file with no folder.
+    let folder = rel.parent()?;
+    if folder.file_name()?.to_str()? != id {
+        return None;
+    }
+    let default = cfg.get_str("sensitivity.default").unwrap_or_else(|| "personal".into());
+    let sens = e.str_field("sensitivity").map(str::to_string).unwrap_or(default);
+    Some((cfg.base.join(folder), sens))
+}
+
+fn task_log(cfg: &Config, arg: &str, write: bool, json_out: bool) -> Result<()> {
+    let c = Client::from_config(cfg)?;
+    let mut task = arg.to_string();
+    let mut found = if cfg.has_base() { find_task(cfg, &task) } else { None };
+    if found.is_none() {
+        // Perhaps a work item: use its task.
+        if let Ok(w) = c.get(&format!("/v1/work/{arg}"), &[]) {
+            let t = s(&w, "task");
+            let t = if t.is_empty() && s(&w, "kind") == "task" { arg } else { t };
+            if !t.is_empty() {
+                task = t.trim_start_matches("[[").trim_end_matches("]]").to_string();
+                found = if cfg.has_base() { find_task(cfg, &task) } else { None };
             }
         }
-        if let Some(sn) = since {
-            q.push(("since", sn.to_string()));
+    }
+    if write && found.is_none() {
+        if !cfg.has_base() {
+            bail!("no base here to write into; run inside the base, or without --write to print the log");
         }
-        let v = c.get("/v1/events", &q)?;
-        let rows = v.as_array().cloned().unwrap_or_default();
-        if a.json && !a.follow {
+        bail!("no task folder for {task} in this base (a task is tasks/<id>/<id>.md with type: task)");
+    }
+    let sensitivity = found.as_ref().map(|(_, s)| s.clone());
+    let mut q = vec![("format", "json".to_string())];
+    if let Some(sn) = &sensitivity {
+        q.push(("sensitivity", sn.clone()));
+    }
+    let v = c.get(&format!("/v1/tasks/{task}/log"), &q)?;
+    if v.get("capped").and_then(Value::as_bool) == Some(true) {
+        eprintln!(
+            "warning: the task is {} but your clearance is lower, so this log may be missing events; refresh it as someone cleared for {}",
+            s(&v, "sensitivity"),
+            s(&v, "sensitivity")
+        );
+    }
+    let md = s(&v, "markdown").to_string();
+    if !write {
+        if json_out {
             return print_json(&v);
         }
-        for e in &rows {
-            if a.json {
-                println!("{e}");
-            } else {
-                print_event(e);
-            }
-        }
-        if let Some(last) = rows.last().and_then(|e| e.get("id")).and_then(Value::as_i64) {
-            since = Some(last);
-        }
-        if !a.follow {
-            if rows.is_empty() && first && !a.json {
-                println!("No events.");
-            }
-            return Ok(());
-        }
-        if since.is_none() {
-            // Nothing yet: start from the newest so only new events print.
-            since = Some(0);
-        }
-        first = false;
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        print!("{md}");
+        return Ok(());
     }
+    let (folder, _) = found.expect("checked above");
+    let path = folder.join("log.md");
+    let old = std::fs::read_to_string(&path).ok();
+    let changed = old.as_deref() != Some(md.as_str());
+    if changed {
+        std::fs::write(&path, &md).map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))?;
+    }
+    let shown = path.strip_prefix(&cfg.base).unwrap_or(&path).display().to_string();
+    if json_out {
+        return print_json(&json!({ "path": shown, "changed": changed, "events": v.get("events"), "last_event": v.get("last_event") }));
+    }
+    if changed {
+        println!("Wrote {shown} ({} events).", v.get("events").and_then(Value::as_i64).unwrap_or(0));
+    } else {
+        println!("{shown} is up to date.");
+    }
+    Ok(())
 }
