@@ -20,6 +20,26 @@ work:
   lease: 10m
   heartbeat: 2m
 
+# `cb runner`: starts agents on this machine for the work waiting for its slots. See `cb help runner`.
+runner:
+  enabled: false
+  # Runtimes this machine starts; slots with other runtimes are left alone.
+  runtimes: [claude-code]
+  # Runs at a time on this machine.
+  max_concurrent: 1
+  # How often to ask the hub for new work.
+  poll: 30s
+  # A run still going after this is stopped and its work marked failed.
+  timeout: 2h
+  # A slot whose work went back to the queue waits this long before taking work again.
+  retry_after: 5m
+  # Where each run's git worktree and log go, relative to the base. Must be git-ignored.
+  worktree_root: .cb/worktrees
+  claude:
+    bin: claude
+    # Added after `-p "<prompt>"`. Headless runs cannot ask for permission, so allow what agents need.
+    args: [--permission-mode, acceptEdits, --allowedTools, "Bash(cb *) Bash(git *)"]
+
 budgets:
   reserve: 20%
 
@@ -30,6 +50,7 @@ lint:
   # Folders and files (relative to the base) that are not entries.
   exclude:
     - .git
+    - .cb
     - .scratch
     - .obsidian
     - .trash

@@ -241,5 +241,148 @@ fn hub_end_to_end() {
     assert!(tool_text(6).contains("requeued"), "{}", tool_text(6));
     assert!(env.ok(b, u, &["roster"]).contains("free"));
 
+    runner_runs(&env, u, &node_token);
+
     drop(server);
+}
+
+/// The fake runtime: records its prompt, flags two runs at once, then acts on a word in the title.
+const FAKE_RUNTIME: &str = r#"#!/bin/sh
+prompt="$2"
+printf '%s' "$prompt" > "$FAKE_OUT/$CB_WORK.prompt"
+pwd > "$FAKE_OUT/$CB_WORK.pwd"
+mkdir "$FAKE_OUT/busy" 2>/dev/null || echo "two runs at once" > "$FAKE_OUT/overlap"
+trap 'rmdir "$FAKE_OUT/busy" 2>/dev/null' EXIT
+trap 'exit 143' TERM
+case "$prompt" in
+  *"say done"*) "$FAKE_CB" log "writing notes" && "$FAKE_CB" work done "$CB_WORK" --result "three notes" ;;
+  *"say crash"*) exit 3 ;;
+  *"say later"*) exit 75 ;;
+  *"say sleep"*) sleep 30 & wait ;;
+esac
+"#;
+
+fn git(dir: &Path, args: &[&str]) {
+    let o =
+        Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).output().unwrap();
+    assert!(o.status.success(), "git {args:?}: {}", text(&o));
+}
+
+fn wait_for(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        assert!(start.elapsed() < Duration::from_secs(secs), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// `cb runner` on node box1, with a fake runtime in place of claude.
+fn runner_runs(env: &Env, u: &str, node: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let rb = tempfile::tempdir().unwrap();
+    let r = rb.path();
+    fs::write(r.join("config.yaml"), "version: 1\n").unwrap();
+    fs::write(r.join(".gitignore"), "/.cb/\n/config.local.yaml\n").unwrap();
+    fs::write(r.join("config.local.yaml"), "node: box1\n").unwrap();
+    fs::create_dir_all(r.join("data/tickets")).unwrap();
+    fs::write(r.join("data/tickets/run-1.md"), "---\nid: run-1\ntype: ticket\n---\nWrite three notes about the parser.\n").unwrap();
+    git(r, &["init", "-q", "-b", "main"]);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-q", "-m", "start"]);
+    let outd = tempfile::tempdir().unwrap();
+    let out = outd.path();
+    let fake = out.join("fake-claude");
+    fs::write(&fake, FAKE_RUNTIME).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let bin = format!("runner.claude.bin={}", fake.display());
+    let runner = |extra: &[&str]| {
+        let mut args =
+            vec!["runner", "--set", "runner.enabled=true", "--set", "runner.poll=1s", "--set", &bin, "--set", "runner.claude.args=[]"];
+        args.extend_from_slice(extra);
+        let mut c = env.cmd(r, node, &args);
+        c.env("FAKE_OUT", out).env("FAKE_CB", env!("CARGO_BIN_EXE_cb"));
+        c
+    };
+    let status = |id: &str| -> serde_json::Value { serde_json::from_str(&env.ok(r, u, &["work", "show", id, "--json"])).unwrap() };
+
+    // Off until enabled; doctor checks the runtime's program.
+    let o = env.cmd(r, node, &["runner", "--once"]).output().unwrap();
+    assert!(!o.status.success() && text(&o).contains("not enabled"), "{}", text(&o));
+    let o = env.cmd(r, node, &["doctor", "--set", "runner.enabled=true", "--set", "runner.claude.bin=/nowhere/claude"]).output().unwrap();
+    assert!(text(&o).contains("FAIL runtime claude-code: /nowhere/claude not found"), "{}", text(&o));
+    let o = env.cmd(r, node, &["doctor", "--set", "runner.enabled=true", "--set", &bin]).output().unwrap();
+    assert!(text(&o).contains("worktrees go in .cb/worktrees/, which is git-ignored"), "{}", text(&o));
+
+    env.ok(r, u, &["work", "cancel", "base-99"]);
+    env.ok(r, node, &["roster", "add", "scribe", "--id", "scribe.claude.box1.a"]);
+    env.ok(r, node, &["roster", "add", "scribe", "--id", "scribe.claude.box1.b"]);
+    env.ok(r, u, &["work", "add", "Notes, say done", "--role", "scribe", "--id", "run-1"]);
+    env.ok(r, u, &["work", "add", "Crash, say crash", "--instance", "scribe.claude.box1.b", "--id", "run-2"]);
+    env.ok(r, u, &["work", "add", "Quiet", "--role", "scribe", "--id", "run-3"]);
+    env.ok(r, u, &["work", "add", "Later, say later", "--instance", "scribe.claude.box1.a", "--id", "run-4"]);
+
+    // One pass, one run at a time, until nothing more can start.
+    let o = runner(&["--once"]).output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(!out.join("overlap").exists(), "max_concurrent 1 means one at a time: {}", text(&o));
+    let w1 = status("run-1");
+    assert_eq!((w1["status"].as_str(), w1["result"].as_str()), (Some("done"), Some("three notes")), "{}", text(&o));
+    let prompt = fs::read_to_string(out.join("run-1.prompt")).unwrap();
+    assert!(prompt.contains("Write three notes about the parser.") && prompt.contains("cb work done run-1"), "{prompt}");
+    let wt1 = PathBuf::from(fs::read_to_string(out.join("run-1.pwd")).unwrap().trim());
+    assert!(wt1.starts_with(r.canonicalize().unwrap().join(".cb/worktrees")), "{}", wt1.display());
+    assert!(!wt1.exists(), "a done run's worktree is removed");
+    let w2 = status("run-2");
+    assert_eq!(w2["status"], "failed");
+    assert!(w2["result"].as_str().unwrap().contains("exited with code 3"), "{w2}");
+    let wt2 = PathBuf::from(fs::read_to_string(out.join("run-2.pwd")).unwrap().trim());
+    assert!(wt2.join("config.yaml").exists(), "a failed run's worktree is kept");
+    let w3 = status("run-3");
+    assert_eq!(w3["status"], "failed");
+    assert!(w3["result"].as_str().unwrap().contains("without marking the work done"), "{w3}");
+    assert_eq!(status("run-4")["status"], "queued", "exit 75 hands the work back");
+    let wt4 = PathBuf::from(fs::read_to_string(out.join("run-4.pwd")).unwrap().trim());
+    assert!(!wt4.exists(), "a handed-back run's worktree is removed");
+    let branches =
+        String::from_utf8(Command::new("git").arg("-C").arg(r).args(["branch", "--list", "cb/*"]).output().unwrap().stdout).unwrap();
+    assert!(branches.contains("cb/run-2-") && !branches.contains("cb/run-1-") && !branches.contains("cb/run-4-"), "{branches}");
+    let roster = env.ok(r, u, &["roster", "--json"]);
+    let rows: serde_json::Value = serde_json::from_str(&roster).unwrap();
+    assert!(rows.as_array().unwrap().iter().filter(|x| x["role"] == "scribe").all(|x| x["session"].is_null()), "{roster}");
+    let ev = env.ok(r, u, &["events", "--work", "run-1", "--limit", "100"]);
+    for kind in ["work.claimed", "runner.started", "log", "work.done", "runner.finished"] {
+        assert!(ev.contains(kind), "run-1 events have {kind}: {ev}");
+    }
+    env.ok(r, u, &["work", "cancel", "run-4"]);
+
+    // A run past runner.timeout is stopped and failed.
+    env.ok(r, u, &["work", "add", "Slow, say sleep", "--instance", "scribe.claude.box1.b", "--id", "run-5"]);
+    let o = runner(&["--once", "--set", "runner.timeout=2s"]).output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let w5 = status("run-5");
+    assert_eq!(w5["status"], "failed");
+    assert!(w5["result"].as_str().unwrap().contains("timed out after 2s"), "{w5}");
+
+    // SIGTERM stops the runtime and hands its work back.
+    env.ok(r, u, &["work", "add", "Slow again, say sleep", "--role", "scribe", "--id", "run-6"]);
+    let mut child = runner(&[]).stderr(Stdio::piped()).spawn().unwrap();
+    wait_for("run-6 to be claimed", 15, || status("run-6")["status"] == "claimed" && out.join("run-6.pwd").exists());
+    std::thread::sleep(Duration::from_millis(500));
+    let o = Command::new("kill").args(["-TERM", &child.id().to_string()]).output().unwrap();
+    assert!(o.status.success());
+    let start = Instant::now();
+    let st = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "the runner did not stop");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let mut err = String::new();
+    std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
+    assert!(st.success(), "{err}");
+    let w6 = status("run-6");
+    assert_eq!(w6["status"], "queued", "{err}");
+    assert!(w6["session"].is_null());
+    env.ok(r, u, &["work", "cancel", "run-6"]);
 }

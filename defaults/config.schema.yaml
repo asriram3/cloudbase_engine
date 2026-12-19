@@ -66,6 +66,18 @@ repos:
 runner:
   type: map
   where: local
+  description: "`cb runner`, which starts agents on this machine. See `cb help runner`."
   keys:
-    enabled: { type: boolean }
-    runtimes: { type: list }
+    enabled: { type: boolean, description: Whether this machine runs agents. }
+    runtimes: { type: list, description: "Runtimes this machine starts, e.g. [claude-code]." }
+    max_concurrent: { type: integer, description: Runs at a time on this machine. }
+    poll: { type: duration, description: How often to ask the hub for new work. }
+    timeout: { type: duration, description: Longest a run may take before it is stopped and its work failed. }
+    retry_after: { type: duration, description: How long a slot waits after its work went back to the queue. }
+    worktree_root: { type: path, description: Where run worktrees and logs go, relative to the base; git-ignored. }
+    claude:
+      type: map
+      description: The claude-code runtime.
+      keys:
+        bin: { type: string, description: "The claude program: a name on PATH or a path." }
+        args: { type: list, description: "Options added after -p \"<prompt>\"." }
