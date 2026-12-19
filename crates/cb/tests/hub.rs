@@ -80,6 +80,8 @@ fn text(o: &Output) -> String {
 struct Env {
     db: String,
     url: String,
+    /// An empty XDG_CONFIG_HOME, so a pointer file on the test machine never leaks in.
+    cfg_home: PathBuf,
 }
 
 impl Env {
@@ -90,6 +92,7 @@ impl Env {
             .current_dir(dir)
             .env_remove("CLOUDBASE_DIR")
             .env_remove("CB_SESSION")
+            .env("XDG_CONFIG_HOME", &self.cfg_home)
             .env("CB_HUB_TOKEN", token);
         c
     }
@@ -118,9 +121,9 @@ fn hub_end_to_end() {
         return;
     };
     let port = free_port();
-    let env = Env { db: pg.url.clone(), url: format!("http://127.0.0.1:{port}") };
     let nowhere = tempfile::tempdir().unwrap();
     let n = nowhere.path();
+    let env = Env { db: pg.url.clone(), url: format!("http://127.0.0.1:{port}"), cfg_home: n.join("xdg") };
 
     // Admin, straight on the database. Serving refuses an unmigrated database.
     let o = env.cmd(n, "", &["serve", "--listen", &format!("127.0.0.1:{port}")]).output().unwrap();
@@ -178,7 +181,7 @@ fn hub_end_to_end() {
     // Join, claim, log, message, finish.
     assert!(env.ok(b, u, &["join", "--role", "builder"]).contains("Joined as builder.claude.box1."));
     assert!(b.join(".cb/session.json").exists());
-    assert!(env.fails(b, u, &["join", "--role", "builder"]).contains("already has session"));
+    assert!(env.fails(b, u, &["join", "--role", "builder"]).contains("this folder already has session"));
     let claimed = env.ok(b, u, &["work", "next"]);
     assert!(claimed.contains("Urgent fix") && claimed.contains("claimed"), "{claimed}");
     let urgent_id = claimed.lines().nth(1).unwrap().split(':').next().unwrap().trim().to_string();
@@ -250,6 +253,7 @@ fn hub_end_to_end() {
     assert!(waited["events"].as_array().unwrap().iter().any(|e| e["data"]["text"] == "found the cause"), "{waited}");
     assert!(env.ok(b, u, &["roster"]).contains("free"));
 
+    per_folder_sessions(&env, b, u);
     clearance(&env, b, u, &sam_token, &open_token);
     task_log(&env, b, u, &sam_token);
     let followers = streaming(&env, b, u, &sam_token);
@@ -296,6 +300,49 @@ fn wait_for(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
         assert!(start.elapsed() < Duration::from_secs(secs), "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// Callers outside the base get a session per working folder (its git top-level, or the folder itself).
+fn per_folder_sessions(env: &Env, b: &Path, u: &str) {
+    let ws = tempfile::tempdir().unwrap();
+    let (app1, app2) = (ws.path().join("app1"), ws.path().join("app2"));
+    fs::create_dir_all(app1.join("src/deep")).unwrap();
+    fs::create_dir_all(&app2).unwrap();
+    git(&app1, &["init", "-q"]);
+    let run = |dir: &Path, args: &[&str], ok: bool| {
+        let o = env.cmd(dir, u, args).env("CLOUDBASE_DIR", b).output().unwrap();
+        assert_eq!(o.status.success(), ok, "cb {args:?} in {}: {}", dir.display(), text(&o));
+        text(&o)
+    };
+    let sessions = || -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(b.join(".cb/sessions"))
+            .map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
+
+    let one = run(&app1.join("src/deep"), &["join", "--role", "scout", "--new"], true);
+    assert!(one.contains("Joined as scout."), "{one}");
+    let two = run(&app2, &["join", "--role", "scout", "--new"], true);
+    let files = sessions();
+    assert_eq!(files.len(), 2, "one session file per folder: {files:?}");
+    assert!(files[0].starts_with("app1-") && files[1].starts_with("app2-"), "{files:?}");
+    assert!(!b.join(".cb/session.json").exists(), "the base's own session file is untouched");
+
+    let id_of = |s: &str| s.split("(session ").nth(1).unwrap().split(')').next().unwrap().to_string();
+    let (s1, s2) = (id_of(&one), id_of(&two));
+    assert_ne!(s1, s2);
+    assert!(run(&app1, &["whoami"], true).contains(&s1), "the repo's top-level and a subfolder share a session");
+    assert!(run(&app2, &["whoami"], true).contains(&s2));
+    assert!(run(b, &["whoami"], true).contains("no session"), "the base itself has none");
+    assert!(run(&app1, &["join", "--role", "scout"], false).contains("this folder already has session"));
+
+    run(&app1, &["leave"], true);
+    assert_eq!(sessions().len(), 1, "leaving clears only that folder's session");
+    assert!(run(&app2, &["whoami"], true).contains(&s2));
+    run(&app2, &["leave"], true);
+    assert!(sessions().is_empty());
 }
 
 /// `cb runner` on node box1, with a fake runtime in place of claude.

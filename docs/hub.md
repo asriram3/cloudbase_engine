@@ -16,7 +16,7 @@ The hub is deterministic code with no AI in it. Only the engine touches the tabl
 ## How work flows
 
 1. **Queue.** Someone queues work for a role: `cb work add "Fix the parser" --role builder --id base-23`. Higher `--priority` goes first. `--instance <slot>` assigns it to one slot instead.
-2. **Join.** A session takes a free slot of its role: `cb join --role builder`. The session is saved in `.cb/session.json` in the base (each git worktree has its own). `--new` adds a slot when none is free.
+2. **Join.** A session takes a free slot of its role: `cb join --role builder`. The session is saved per working folder: in `.cb/session.json` in the base for a caller inside the base (each git worktree of the base has its own), and in `.cb/sessions/<folder>-<hash>.json` in the base for a caller elsewhere, keyed by the git top-level of the current folder (or the folder itself outside git). So sessions in two project repos never collide, and `cb whoami`, `cb leave`, `cb heartbeat` and `cb mcp` act on the current folder's session. `CB_SESSION` overrides the file. `--new` adds a slot when none is free.
 3. **Claim.** `cb work next` claims the best waiting work: assigned to this slot first, then the role's queue by priority and age. `cb work claim <id>` claims one piece.
 4. **Report.** `cb log <text>` records an event, tied to the work the session holds. `cb msg send` and `cb msg inbox` talk to other slots.
 5. **Finish.** `cb work done <id>`, `cb work fail <id>`, or `cb work release <id>` to put it back. `cb leave` ends the session.

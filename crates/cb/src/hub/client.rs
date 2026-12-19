@@ -5,11 +5,13 @@ use crate::config::Config;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_TOKEN_FILE: &str = "secrets/hub-token";
-/// Where `cb join` keeps the session, relative to the base (each worktree has its own).
+/// Where `cb join` keeps the session of a caller inside the base, relative to the base (each worktree has its own).
 pub const SESSION_FILE: &str = ".cb/session.json";
+/// Where sessions of callers outside the base go, one file per working folder, relative to the base.
+pub const SESSIONS_DIR: &str = ".cb/sessions";
 
 pub struct Client {
     pub url: String,
@@ -110,8 +112,35 @@ pub fn find_token(cfg: &Config) -> Result<String> {
     Ok(t)
 }
 
+/// The session file for the current folder: `.cb/session.json` for callers inside the base, otherwise
+/// `.cb/sessions/<folder>-<hash>.json`, keyed by the git top-level of the current folder (or the folder itself).
 pub fn session_path(cfg: &Config) -> PathBuf {
-    cfg.base.join(SESSION_FILE)
+    match std::env::current_dir() {
+        Ok(cwd) => session_path_for(&cfg.base, &cwd),
+        Err(_) => cfg.base.join(SESSION_FILE),
+    }
+}
+
+pub fn session_path_for(base: &Path, cwd: &Path) -> PathBuf {
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let (base_c, cwd_c) = (canon(base), canon(cwd));
+    if cwd_c.starts_with(&base_c) {
+        return base.join(SESSION_FILE);
+    }
+    let key = crate::util::git_toplevel(&cwd_c).map(|p| canon(&p)).unwrap_or(cwd_c);
+    base.join(SESSIONS_DIR).join(format!("{}.json", folder_key(&key)))
+}
+
+/// `<folder name>-<first 8 hex digits of the sha256 of the full path>`: readable, and unique per folder.
+pub fn folder_key(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let name: String = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect())
+        .filter(|n: &String| !n.is_empty())
+        .unwrap_or_else(|| "root".into());
+    let hash = Sha256::digest(dir.to_string_lossy().as_bytes());
+    format!("{name}-{}", &hex::encode(hash)[..8])
 }
 
 /// The current session: `CB_SESSION` (an id), else the file `cb join` wrote.

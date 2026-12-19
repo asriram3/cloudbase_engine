@@ -205,7 +205,8 @@ fn hub_checks(d: &mut Doctor, cfg: &Config) {
         match live {
             true => d.say(Status::Ok, &format!("session {} as {} is live", s.session, s.instance)),
             false => {
-                d.say(Status::Warn, &format!("{} names session {}, which has ended; `cb leave` clears it", client::SESSION_FILE, s.session))
+                let file = tilde(&client::session_path(cfg));
+                d.say(Status::Warn, &format!("{file} names session {}, which has ended; `cb leave` clears it", s.session))
             }
         }
     }

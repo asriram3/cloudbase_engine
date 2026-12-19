@@ -56,6 +56,13 @@ pub fn is_git_repo(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// The top folder of the git work tree holding `dir`, if it is in one.
+pub fn git_toplevel(dir: &Path) -> Option<std::path::PathBuf> {
+    let o = Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    (o.status.success() && !t.is_empty()).then(|| std::path::PathBuf::from(t))
+}
+
 /// Whether git would ignore `rel` (a path relative to the repo, which need not exist).
 pub fn git_ignores(dir: &Path, rel: &str) -> bool {
     Command::new("git").arg("-C").arg(dir).args(["check-ignore", "-q", "--no-index", rel]).status().map(|s| s.success()).unwrap_or(false)
