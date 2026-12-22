@@ -27,6 +27,11 @@ impl World {
             .current_dir(dir)
             .env_remove("CLOUDBASE_DIR")
             .env_remove("CB_SESSION")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("HC_SOCKET")
+            .env_remove("HC_TERMINAL_SOCKET")
+            .env_remove("HC_TERMINAL_ID")
             .env_remove("CB_HUB_TOKEN")
             .env_remove("CODEX_HOME")
             .env("HOME", self.home())
@@ -405,4 +410,58 @@ fn setup_installs_updates_and_removes_the_timer() {
     let o = w.cb(&w.b, &["setup"]);
     assert!(text(&o).contains("remove the sync timer, since sync.enabled is false"), "{}", text(&o));
     assert!(!units.join("cb-sync.timer").exists() && units.join("cb-sync.service").exists());
+}
+
+/// agents.auto_join and agents.serve: setup adds the hooks and the service, and takes back only its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn setup_adds_and_removes_the_agent_hooks_and_service() {
+    let w = world();
+    let settings = w.home().join(".claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let mine = "{\n  \"theme\": \"dark\",\n  \"hooks\": {\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"say done\"\n          }\n        ]\n      }\n    ]\n  },\n  \"apple\": 1\n}\n";
+    fs::write(&settings, mine).unwrap();
+    let unit = w.home().join(".config/systemd/user/cb-agents.service");
+    let off = ["setup", "--node", "nodeb", "--set", "agents.herdr.bin=/nowhere/hc"];
+    let on = [&off[..], &["--set", "agents.auto_join=true", "--set", "agents.serve=true"]].concat();
+
+    let o = w.cb(&w.b, &off);
+    assert!(o.status.success() && text(&o).contains("sessions do not join the roster by themselves"), "{}", text(&o));
+    let o = w.cb(&w.b, &[&on[..], &["--dry-run"]].concat());
+    assert!(text(&o).contains("would add cb's hooks to ~/.claude/settings.json"), "{}", text(&o));
+    assert!(fs::read_to_string(&settings).unwrap() == mine && !unit.exists(), "nothing by default or in a dry run");
+
+    let o = w.cb(&w.b, &on);
+    assert!(o.status.success() && text(&o).contains("herdr's `hc` was not found"), "{}", text(&o));
+    let with = fs::read_to_string(&settings).unwrap();
+    let base = w.b.canonicalize().unwrap();
+    assert!(with.contains("say done") && with.contains(&format!("--base '{}' agent hook --managed", base.display())), "{with}");
+    assert!(fs::read_to_string(&unit).unwrap().contains(&format!("--base \"{}\" agent serve", base.display())));
+    let names: Vec<_> = fs::read_dir(settings.parent().unwrap()).unwrap().map(|f| f.unwrap().file_name()).collect();
+    assert_eq!(names, ["settings.json"], "no copies are left behind");
+    let o = w.cb(&w.b, &on);
+    assert!(text(&o).contains("settings.json has cb's hooks") && fs::read_to_string(&settings).unwrap() == with, "{}", text(&o));
+
+    let doctor = |sets: &[&str]| text(&w.cb(&w.b, &[&["doctor", "--set", "agents.herdr.bin=/nowhere/hc"], sets].concat()));
+    let t = doctor(&["--set", "agents.auto_join=true", "--set", "agents.serve=true"]);
+    for want in ["has cb's hooks, so sessions join", "cb-agents.service is installed and up to date", "warn herdr's `hc` was not found"] {
+        assert!(t.contains(want), "{want}: {t}");
+    }
+    let t = doctor(&[]);
+    assert!(t.contains("still has cb's hooks; run `cb setup`") && t.contains("ok   herdr's `hc` was not found"), "{t}");
+
+    let o = w.cb(&w.b, &off);
+    assert!(text(&o).contains("remove cb's hooks") && text(&o).contains("stop and remove"), "{}", text(&o));
+    assert_eq!(fs::read_to_string(&settings).unwrap(), mine, "exactly as it was");
+    assert!(!unit.exists());
+
+    // A file cb cannot read, and a service someone else wrote, stay as they are.
+    fs::write(&settings, "{ // mine\n}").unwrap();
+    fs::write(&unit, "[Service]\n").unwrap();
+    let o = w.cb(&w.b, &on);
+    assert!(o.status.success() && text(&o).contains("is left alone") && text(&o).contains("was not written by cb setup"), "{}", text(&o));
+    assert_eq!(
+        (fs::read_to_string(&settings).unwrap().as_str(), fs::read_to_string(&unit).unwrap().as_str()),
+        ("{ // mine\n}", "[Service]\n")
+    );
 }
