@@ -404,6 +404,7 @@ impl Store {
         Ok(inst)
     }
 
+    /// Every slot, but for those of agents that went away: such a slot waits for its own agent only.
     pub async fn roster(&self, actor: &Actor) -> HResult<Vec<RosterRow>> {
         self.sweep().await?;
         Ok(sqlx::query_as(
@@ -412,7 +413,7 @@ impl Store {
                     (select count(*) from messages m where m.read_at is null and m.to_kind = 'instance' and m.to_id = i.id
                        and m.sensitivity = any($1)) as unread
              from instances i left join sessions s on s.instance = i.id and s.ended is null
-             where i.retired is null order by i.role, i.node, i.id",
+             where i.retired is null and (s.id is not null or not i.ephemeral) order by i.role, i.node, i.id",
         )
         .bind(actor.readable())
         .fetch_all(&self.pool)
@@ -424,6 +425,10 @@ impl Store {
     pub async fn start_session(&self, actor: &Actor, req: StartSession) -> HResult<SessionInfo> {
         self.sweep().await?;
         let mut tx = self.pool.begin().await?;
+        if req.parent.is_some() || req.name.is_some() {
+            // Before any row is locked: everyone who changes the tree takes this first.
+            super::agents::lock(&mut tx).await?;
+        }
         let inst: Option<Instance> = match &req.instance {
             Some(id) => {
                 let i: Instance =
@@ -445,7 +450,7 @@ impl Store {
                 let role = req.role.as_deref().ok_or_else(|| bad("give an instance or a role"))?;
                 sqlx::query_as(
                     "select id, role, runtime, node, created from instances i
-                     where retired is null and role = $1
+                     where retired is null and not ephemeral and role = $1
                        and ($2::text is null or runtime = $2) and ($3::text is null or node = $3)
                        and not exists (select 1 from sessions s where s.instance = i.id and s.ended is null)
                      order by id limit 1 for update skip locked",
@@ -585,25 +590,25 @@ impl Store {
             self.resume(actor, sid).await?;
         }
         let s = self.session(actor, sid).await?;
-        let (lease_until,): (DateTime<Utc>,) =
-            sqlx::query_as(
-                "update sessions set heartbeat = now(), lease_until = now() + $2::interval, kind = coalesce($3, kind),
+        let (lease_until,): (DateTime<Utc>,) = sqlx::query_as(
+            "update sessions set heartbeat = now(), lease_until = now() + $2::interval, kind = coalesce($3, kind),
                         terminal = coalesce($4, terminal), os_user = coalesce($5, os_user), cwd = coalesce($6, cwd),
                         status_at = case when $7 is null or $7 = status then status_at else now() end, status = coalesce($7, status),
                         task = coalesce($8, task), task_sensitivity = coalesce($9, task_sensitivity)
-                 where id = $1 and ended is null returning lease_until")
-                .bind(sid)
-                .bind(self.lease)
-                .bind(&facts.kind)
-                .bind(&facts.terminal)
-                .bind(&facts.os_user)
-                .bind(&facts.cwd)
-                .bind(&facts.status)
-                .bind(&facts.task)
-                .bind(&facts.task_sensitivity)
-                .fetch_optional(&self.pool)
-                .await?
-                .ok_or_else(|| HubError::Gone(format!("session {sid} ended; join again")))?;
+                 where id = $1 and ended is null returning lease_until",
+        )
+        .bind(sid)
+        .bind(self.lease)
+        .bind(&facts.kind)
+        .bind(&facts.terminal)
+        .bind(&facts.os_user)
+        .bind(&facts.cwd)
+        .bind(&facts.status)
+        .bind(&facts.task)
+        .bind(&facts.task_sensitivity)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| HubError::Gone(format!("session {sid} ended; join again")))?;
         let unread = self.unread(actor, &s).await?;
         Ok(json!({ "session": sid, "instance": s.instance, "lease_until": lease_until, "unread": unread }))
     }

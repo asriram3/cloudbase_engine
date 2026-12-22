@@ -218,8 +218,7 @@ impl Tree {
 
     /// Everything below, deepest first.
     pub fn descendants(&self, id: &str) -> Vec<&str> {
-        let mut out: Vec<(usize, &str)> =
-            self.slots.keys().filter(|k| self.is_below(k, id)).map(|k| (self.depth(k), k.as_str())).collect();
+        let mut out: Vec<(usize, &str)> = self.slots.keys().filter(|k| self.is_below(k, id)).map(|k| (self.depth(k), k.as_str())).collect();
         out.sort_by(|a, b| b.cmp(a));
         out.into_iter().map(|(_, k)| k).collect()
     }
@@ -298,7 +297,9 @@ impl Who {
         }
         Err(HubError::Forbidden(match self {
             Who::Agent(me) if me == target => "an agent controls only the agents below it, not itself".into(),
-            Who::Agent(me) => format!("{target} is not below {me} in the tree; an agent controls only the agents below it"),
+            Who::Agent(me) => format!(
+                "{target} is not below {me} in the tree; an agent controls only the agents below it. (A person in a folder where an agent joined: set CB_SESSION=none to act as yourself)"
+            ),
             _ => format!(
                 "a node's token controls only agents it started; {target} is not one. Use a user's token, or call from the session of an agent above it"
             ),
@@ -448,7 +449,7 @@ pub struct Delivery {
     pub relation: String,
 }
 
-async fn lock(tx: &mut Transaction<'_, Postgres>) -> HResult<()> {
+pub(crate) async fn lock(tx: &mut Transaction<'_, Postgres>) -> HResult<()> {
     sqlx::query("select pg_advisory_xact_lock($1)").bind(TREE_LOCK).execute(&mut **tx).await?;
     Ok(())
 }
@@ -620,6 +621,14 @@ impl Store {
         Ok(())
     }
 
+    /// The root's name makes its bearer the root, so while it is free no agent may give it out.
+    fn may_name(&self, who: &Who, name: &str) -> HResult<()> {
+        if self.agents.root.as_deref() == Some(name) && !matches!(who, Who::User(_)) {
+            return Err(HubError::Forbidden(format!("{name} is the root's name (agents.root); only a user's token may give it")));
+        }
+        Ok(())
+    }
+
     async fn set_name(&self, tx: &mut Transaction<'_, Postgres>, tree: &Tree, id: &str, name: &str) -> HResult<()> {
         if !valid_name(name) {
             return Err(bad(format!("name {name:?} must be 1 to {MAX_NAME} lowercase letters, digits, dashes and underscores")));
@@ -689,9 +698,8 @@ impl Store {
     /// Live agents and everything above them; with `all`, free slots too.
     pub async fn agents(&self, actor: &Actor, q: AgentQuery) -> HResult<Vec<AgentRow>> {
         let (tree, rows) = self.agent_rows(actor).await?;
-        let picked = |r: &AgentRow| {
-            q.node.as_ref().is_none_or(|n| *n == r.node) && q.os_user.as_ref().is_none_or(|u| r.os_user.as_ref() == Some(u))
-        };
+        let picked =
+            |r: &AgentRow| q.node.as_ref().is_none_or(|n| *n == r.node) && q.os_user.as_ref().is_none_or(|u| r.os_user.as_ref() == Some(u));
         let mut keep: BTreeSet<String> = BTreeSet::new();
         for r in rows.iter().filter(|r| (q.all || r.session.is_some()) && picked(r)) {
             keep.insert(r.id.clone());
@@ -812,6 +820,7 @@ impl Store {
         .bind(if hook { None } else { Some(who.label()) })
         .fetch_one(&mut *tx)
         .await?;
+        self.may_name(&who, &name)?;
         self.set_name(&mut tx, &tree, &id, &name).await?;
         event(
             &mut tx,
@@ -878,7 +887,10 @@ impl Store {
         let parent = parent.or(tree.root.as_deref());
         let depth = parent.map(|p| tree.depth(p)).unwrap_or(0) + 1;
         if depth > l.max_depth {
-            return Err(HubError::Conflict(format!("the tree may be {} levels deep (agents.max_depth); this would be level {depth}", l.max_depth)));
+            return Err(HubError::Conflict(format!(
+                "the tree may be {} levels deep (agents.max_depth); this would be level {depth}",
+                l.max_depth
+            )));
         }
         let started = |s: &&Slot| s.ephemeral && s.spawned_by.is_some();
         if let Some(p) = parent {
@@ -901,7 +913,9 @@ impl Store {
     pub async fn change_agent(&self, actor: &Actor, name: &str, c: Change) -> HResult<Value> {
         let who = self.who(actor, c.session.as_deref()).await?;
         let mut tx = self.pool.begin().await?;
-        lock(&mut tx).await?;
+        if c.parent.is_some() || c.name.is_some() {
+            lock(&mut tx).await?;
+        }
         let tree = self.load_tree(&mut tx).await?;
         let id = tree.resolve(name)?.id.clone();
         let own = who == Who::Agent(id.clone());
@@ -927,6 +941,7 @@ impl Store {
             event(&mut tx, "roster.moved", who.label(), Some(&id), None, None, None, json!({ "parent": p }), DEFAULT_SENSITIVITY).await?;
         }
         if let Some(n) = &c.name {
+            self.may_name(&who, n)?;
             self.set_name(&mut tx, &tree, &id, n).await?;
             event(&mut tx, "roster.renamed", who.label(), Some(&id), None, None, None, json!({ "name": n }), DEFAULT_SENSITIVITY).await?;
         }
@@ -1271,14 +1286,10 @@ impl Store {
     /// How a request went, for whoever made it (the same token), or an admin.
     pub async fn request(&self, actor: &Actor, id: &str) -> HResult<Value> {
         self.sweep().await?;
-        let r: Option<Request> = sqlx::query_as(&format!("select {REQUEST_COLS} from agent_requests where id = $1"))
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let r: Option<Request> =
+            sqlx::query_as(&format!("select {REQUEST_COLS} from agent_requests where id = $1")).bind(id).fetch_optional(&self.pool).await?;
         match r {
-            Some(r) if (actor.admin || r.from_token == Some(actor.token)) && actor.may_read(&r.sensitivity) => {
-                ok(r).map(|Json(v)| v)
-            }
+            Some(r) if (actor.admin || r.from_token == Some(actor.token)) && actor.may_read(&r.sensitivity) => ok(r).map(|Json(v)| v),
             _ => Err(HubError::NotFound(format!("no request {id}"))),
         }
     }
@@ -1334,7 +1345,11 @@ impl Store {
                 } else {
                     "another agent".into()
                 };
-                Delivery { from_name: tree.get(&m.sender).map(|s| s.label().to_string()).unwrap_or_else(|| m.sender.clone()), relation, message: m }
+                Delivery {
+                    from_name: tree.get(&m.sender).map(|s| s.label().to_string()).unwrap_or_else(|| m.sender.clone()),
+                    relation,
+                    message: m,
+                }
             })
             .collect())
     }
@@ -1369,12 +1384,11 @@ struct SessionFacts {
 /// Ends a session because its agent was killed. Work a runner held fails, since putting it back would
 /// start it again; work an interactive agent held goes back to the queue.
 async fn end_killed(tx: &mut Transaction<'_, Postgres>, by: &str, sid: &str) -> HResult<()> {
-    let row: Option<(String, String)> = sqlx::query_as(
-        "update sessions set ended = now(), end_reason = 'killed' where id = $1 and ended is null returning instance, kind",
-    )
-    .bind(sid)
-    .fetch_optional(&mut **tx)
-    .await?;
+    let row: Option<(String, String)> =
+        sqlx::query_as("update sessions set ended = now(), end_reason = 'killed' where id = $1 and ended is null returning instance, kind")
+            .bind(sid)
+            .fetch_optional(&mut **tx)
+            .await?;
     let Some((instance, kind)) = row else { return Ok(()) };
     let mut data = json!({ "killed": true });
     if kind == "runner" {
@@ -1394,7 +1408,8 @@ async fn end_killed(tx: &mut Transaction<'_, Postgres>, by: &str, sid: &str) -> 
         data["requeued"] = json!(requeue(tx, sid).await?);
     }
     event(tx, "session.ended", by, Some(&instance), Some(sid), None, None, data, DEFAULT_SENSITIVITY).await?;
-    let (ephemeral,): (bool,) = sqlx::query_as("select ephemeral from instances where id = $1").bind(&instance).fetch_one(&mut **tx).await?;
+    let (ephemeral,): (bool,) =
+        sqlx::query_as("select ephemeral from instances where id = $1").bind(&instance).fetch_one(&mut **tx).await?;
     if ephemeral {
         retire(tx, by, &instance).await?;
     }
