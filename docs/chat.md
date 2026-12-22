@@ -69,7 +69,7 @@ Posts never ping anyone (`@everyone`, roles and user mentions in agents' text st
 answer pings the person it answers. The bot reacts with 📨 once a person's message is in the hub. The dispatcher sees it in `cb msg inbox`:
 
 ```
-[14:02] #57 node:vps1 (discord:123456789012345678 (Alex)) -> role:dispatcher [base-12]: can you check the build?
+[14:02] #57 node:chatbox (discord:123456789012345678 (Alex)) -> role:dispatcher [base-12]: can you check the build?
     answer with: cb msg send chat:discord.111111111111111111.222222222222222222 "..."
 ```
 
