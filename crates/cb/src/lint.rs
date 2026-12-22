@@ -320,9 +320,9 @@ fn check_field(v: &Value, spec: &FieldSpec, date_re: &Regex, id_re: &Regex) -> R
     Ok(())
 }
 
-/// `{ lat: 30.27, lon: -97.74, radius: 150 }`: degrees, and metres for the optional radius.
+/// `{ lat: 48.85, lon: 2.35, radius: 150 }`: degrees, and metres for the optional radius.
 fn check_geo(v: &Value) -> Result<(), String> {
-    let bad = || "is not a place's position; write { lat: 30.27, lon: -97.74, radius: 150 } (radius in metres)".to_string();
+    let bad = || "is not a place's position; write { lat: 48.85, lon: 2.35, radius: 150 } (radius in metres)".to_string();
     let m = v.as_mapping().ok_or_else(bad)?;
     let num = |k: &str| m.get(k).and_then(Value::as_f64);
     match (num("lat"), num("lon")) {

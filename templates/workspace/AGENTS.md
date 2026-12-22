@@ -56,6 +56,9 @@ finish. If `CB_SESSION` is set, a runner already joined and claimed work for you
 - Decisions, notes and outputs that belong to a task go in the task's folder in the base,
   `data/projects/<id>/tasks/<task>/` (its `decisions.md`, notes, outputs), not only in this repo or the chat.
   `cb task log <task> --write` renders the task's `log.md` from the hub's events.
+- Facts, how-tos and lessons that outlive the task go in the base's wiki as small, linked entries:
+  `cb wiki capture` (it checks for duplicates first), `cb wiki query` to look things up, and `cb wiki rules`
+  for how to write them.
 - Commit in small, focused commits with clear messages, in this repo and in the base.
 - Run `cb lint` in the base after changing entries, and fix what it reports.
 

@@ -2,7 +2,7 @@
 # Per-machine settings go in config.local.yaml (git-ignored). See `cb help config`.
 
 version: 1
-engine: ">=0.4, <0.5"
+engine: ">=0.5, <0.6"
 
 paths:
   data: ./data
