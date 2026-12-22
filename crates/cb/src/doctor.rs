@@ -116,6 +116,8 @@ pub fn run(base: &Path, found_by: FoundBy, sets: &[String]) -> bool {
         }
     }
 
+    wiki_checks(&mut d, &cfg);
+
     println!("\nEntries");
     let scan = lint::scan(&cfg);
     let findings = lint::lint(&scan, &cfg);
@@ -139,6 +141,39 @@ pub fn run(base: &Path, found_by: FoundBy, sets: &[String]) -> bool {
         Status::Fail => println!("Something needs fixing: see FAIL above."),
     }
     d.worst != Status::Fail
+}
+
+/// The wiki: its folders, its index, the inbox and `cb wiki lint`, briefly. Warnings only.
+fn wiki_checks(d: &mut Doctor, cfg: &Config) {
+    use crate::wiki::{self, IndexState};
+    println!("\nWiki (cb help wiki)");
+    let rel = wiki::wiki_rel(cfg);
+    let missing: Vec<String> = wiki::folders(cfg).into_iter().filter(|f| !cfg.base.join(f).is_dir()).collect();
+    if missing.is_empty() {
+        d.say(Status::Ok, &format!("{rel}/ has its folders"));
+    } else {
+        d.say(Status::Warn, &format!("missing {}; `cb setup` creates them", missing.join(", ")));
+        if !cfg.base.join(&rel).is_dir() {
+            return;
+        }
+    }
+    if cfg.base.join(&rel).join("RULES.md").exists() {
+        d.say(Status::Ok, &format!("{rel}/RULES.md holds this base's rules (`cb wiki rules`)"));
+    } else {
+        d.say(Status::Ok, &format!("no {rel}/RULES.md, so the engine's default rules apply (`cb wiki rules`)"));
+    }
+    match wiki::index_state(cfg) {
+        IndexState::Current => d.say(Status::Ok, &format!("{rel}/index.md is up to date")),
+        IndexState::Missing => d.say(Status::Warn, &format!("no {rel}/index.md yet; `cb wiki index` writes it")),
+        IndexState::Stale => d.say(Status::Warn, &format!("{rel}/index.md is out of date; `cb wiki index` refreshes it")),
+        IndexState::Foreign => d.say(Status::Ok, &format!("{rel}/index.md is hand-written, so cb wiki index leaves it alone")),
+    }
+    let waiting = wiki::inbox_count(cfg);
+    if waiting > 0 {
+        d.say(Status::Ok, &format!("{waiting} waiting in {rel}/sources/inbox/; `cb wiki ingest` shows how to file them"));
+    }
+    let (bad, summary) = wiki::health(cfg);
+    d.say(if bad { Status::Warn } else { Status::Ok }, &summary);
 }
 
 /// The pointer lets `cb` find the base from any folder.
