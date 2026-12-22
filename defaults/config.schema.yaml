@@ -26,6 +26,14 @@ hub:
     listen: { type: string, description: "Where cb serve listens, host:port; private addresses only." }
     database: { type: url, description: The Postgres URL cb serve uses. }
     token_file: { type: path, description: This machine's hub token file, relative to the base. }
+    hooks:
+      type: map
+      description: "cb serve's public listener for incoming webhooks. See `cb help hooks`."
+      keys:
+        listen: { type: string, description: "Where the hooks listener binds, host:port (behind a reverse proxy); off when unset." }
+        base: { type: path, description: "A copy of the base the hub's user can read, for hook entries and secrets; default the base cb serve runs in." }
+        max_body: { type: string, description: "Largest body a hook accepts unless its entry says, e.g. 1m or 256k." }
+        rate: { type: string, description: "Most accepted calls per hook and period unless its entry says, e.g. 60/m." }
 work:
   type: map
   keys:

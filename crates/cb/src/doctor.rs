@@ -87,6 +87,7 @@ pub fn run(base: &Path, found_by: FoundBy, sets: &[String]) -> bool {
     workspace_checks(&mut d, &cfg);
 
     hub_checks(&mut d, &cfg);
+    hooks_checks(&mut d, &cfg);
     runner_checks(&mut d, &cfg);
 
     println!("\nSecrets");
@@ -186,6 +187,56 @@ fn workspace_checks(d: &mut Doctor, cfg: &Config) {
         Codex::Linked(l) => d.say(Status::Ok, &format!("{} links to the workspace AGENTS.md (Codex)", tilde(&l))),
         Codex::Unlinked(l) => d.say(Status::Warn, &format!("Codex is installed but {} is missing; `cb setup` links it", tilde(&l))),
         Codex::Own(l) => d.say(Status::Ok, &format!("{} is Codex's own file, so Codex does not see the workspace instructions", tilde(&l))),
+    }
+}
+
+/// Hook entries anywhere; their listener and secrets only where this machine serves them.
+fn hooks_checks(d: &mut Doctor, cfg: &Config) {
+    use crate::hub::hooks;
+    println!("\nHooks (cb help hooks)");
+    let settings = match crate::hub::HubSettings::from_config(cfg) {
+        Ok(s) => s,
+        Err(e) => {
+            d.say(Status::Fail, &format!("hub.hooks settings: {e:#}"));
+            return;
+        }
+    };
+    let Some(listen) = &settings.hooks_listen else {
+        let n = hooks::list(&cfg.base, &settings.hook_limits, &settings.default_sensitivity).len();
+        d.say(Status::Ok, &format!("not served on this machine (hub.hooks.listen); {n} hook entries in {}", hooks::HOOKS_DIR));
+        return;
+    };
+    let host = listen.rsplit_once(':').map(|(h, _)| h.trim_matches(['[', ']'])).unwrap_or(listen);
+    if ["0.0.0.0", "::", ""].contains(&host) {
+        d.say(Status::Warn, &format!("hooks listen on {listen}, every address; bind 127.0.0.1 and let the reverse proxy reach it"));
+    } else {
+        d.say(Status::Ok, &format!("hooks listener: {listen} (POST /hooks/<name>; expose only this, through the reverse proxy)"));
+    }
+    let base = settings.hooks_base.clone().unwrap_or_else(|| cfg.base.clone());
+    if !base.join(hooks::HOOKS_DIR).is_dir() {
+        d.say(Status::Warn, &format!("no {} folder in {}, so every hook answers 404", hooks::HOOKS_DIR, tilde(&base)));
+        return;
+    }
+    let all = hooks::list(&base, &settings.hook_limits, &settings.default_sensitivity);
+    if all.is_empty() {
+        d.say(Status::Ok, &format!("no hook entries in {} yet", hooks::HOOKS_DIR));
+    }
+    for (name, h) in all {
+        match h {
+            Err(e) => d.say(Status::Fail, &format!("hook {name}: {e} (it answers 404 until fixed)")),
+            Ok(h) if !h.enabled => d.say(Status::Ok, &format!("hook {name} is disabled")),
+            Ok(h) => {
+                let path = hooks::secret_path(&base, &name);
+                let shown = format!("{}/{name}", hooks::SECRETS_DIR);
+                if hooks::secret(&base, &name).is_none() {
+                    d.say(Status::Fail, &format!("hook {name} is enabled but {shown} is missing or empty; `cb setup` makes one"));
+                } else if util::mode(&path).is_some_and(|m| m & 0o077 != 0) {
+                    d.say(Status::Warn, &format!("{shown} can be read by others; run `chmod 600 {shown}`"));
+                } else {
+                    d.say(Status::Ok, &format!("hook {name} ({}, event {}) has its secret", h.verify.name(), h.event));
+                }
+            }
+        }
     }
 }
 

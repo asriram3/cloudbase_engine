@@ -948,7 +948,7 @@ impl Store {
             data["author"] = json!(a);
         }
         event(&mut tx, "message.sent", &sender, None, req.session.as_deref(), req.work.as_deref(), task.as_deref(), data, &m.sensitivity)
-        .await?;
+            .await?;
         tx.commit().await?;
         Ok(m)
     }

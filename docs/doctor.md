@@ -12,6 +12,8 @@
 - `config.local.yaml`, `.env` and `secrets/`: git-ignored and not committed; `secrets/` private to its owner;
 - the hub: the token, that the hub answers and accepts it, and that the current folder's saved session is live
   (warnings only);
+- hooks: on a machine with `hub.hooks.listen`, the address, that every hook entry reads, and that every enabled
+  hook has a private secret in `secrets/hooks/` (see `cb help hooks`);
 - the runner, when `runner.enabled` is true: each of `runner.runtimes` has an adapter and its program
   (e.g. `claude`) is found, and the worktree folder is git-ignored (see `cb help runner`);
 - `cb lint`: errors and warnings across all entries.

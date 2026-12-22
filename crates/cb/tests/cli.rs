@@ -340,3 +340,38 @@ fn help_lists_and_shows_topics() {
     assert!(text(&cb(d.path(), &["help", "config"])).contains("# Settings"));
     assert!(!cb(d.path(), &["help", "nope"]).status.success());
 }
+
+#[test]
+fn setup_makes_hook_secrets_and_doctor_checks_hooks() {
+    let d = tempfile::tempdir().unwrap();
+    let target = d.path().join("b");
+    assert!(cb(d.path(), &["init", target.to_str().unwrap()]).status.success());
+    git_init(&target);
+    write(&target, "workflows/hooks/gh.md", &entry("gh", "hook", "verify: github\nenabled: true\nevent: hook.github-push\n"));
+    write(&target, "workflows/hooks/later.md", &entry("later", "hook", "verify: bearer\n"));
+
+    // Not a hooks machine: setup makes no secrets, doctor only counts entries.
+    assert!(cb(&target, &["setup", "--node", "box"]).status.success());
+    assert!(!target.join("secrets/hooks/gh").exists());
+    let o = cb(&target, &["doctor"]);
+    assert!(text(&o).contains("not served on this machine (hub.hooks.listen); 2 hook entries"), "{}", text(&o));
+
+    // A hooks machine with an enabled hook and no secret fails doctor until setup makes one.
+    fs::write(target.join("config.local.yaml"), "node: box\nhub:\n  hooks:\n    listen: 127.0.0.1:7401\n").unwrap();
+    let o = cb(&target, &["doctor"]);
+    assert!(!o.status.success() && text(&o).contains("hook gh is enabled but secrets/hooks/gh is missing"), "{}", text(&o));
+    let o = cb(&target, &["setup"]);
+    assert!(text(&o).contains("make a random secret for hook gh"), "{}", text(&o));
+    let secret = fs::read_to_string(target.join("secrets/hooks/gh")).unwrap();
+    assert_eq!(secret.trim().len(), 64);
+    assert!(!text(&o).contains(secret.trim()), "setup never prints a secret");
+    assert!(!target.join("secrets/hooks/later").exists(), "disabled hooks get no secret");
+    let o = cb(&target, &["doctor"]);
+    let t = text(&o);
+    assert!(t.contains("hooks listener: 127.0.0.1:7401") && t.contains("hook gh (github, event hook.github-push) has its secret"), "{t}");
+    assert!(t.contains("hook later is disabled") && !t.contains(secret.trim()), "{t}");
+    let o = cb(&target, &["setup"]);
+    assert!(!text(&o).contains("make a random secret"), "a rerun keeps the secret: {}", text(&o));
+    assert_eq!(fs::read_to_string(target.join("secrets/hooks/gh")).unwrap(), secret);
+    assert!(cb(&target, &["lint"]).status.success(), "hook entries pass lint: {}", text(&cb(&target, &["lint"])));
+}

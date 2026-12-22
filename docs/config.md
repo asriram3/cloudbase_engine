@@ -29,6 +29,8 @@ Maps merge key by key; anything else is replaced whole.
 | `hub.listen` | either | Where `cb serve` listens (`host:port`); a private address only. |
 | `hub.database` | either | The Postgres URL for `cb serve` and `cb hub`. |
 | `hub.token_file` | config.local.yaml | This machine's hub token, relative to the base (default `secrets/hub-token`). See `cb help hub`. |
+| `hub.hooks.listen`, `hub.hooks.base` | either | The public listener for incoming webhooks (off when unset), and the base it reads hook entries and secrets from. See `cb help hooks`. |
+| `hub.hooks.max_body`, `hub.hooks.rate` | either | Defaults for hooks that set no limits: largest body (`1m`) and accepted calls per period (`60/m`). |
 | `work.lease`, `work.heartbeat` | either | Durations such as `10m`, `2m`. |
 | `budgets.reserve` | either | A percentage such as `20%`. |
 | `chat.adapter`, `chat.server` | either | The chat the base talks through. |

@@ -138,6 +138,7 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
         println!("  - no secrets/hub-token: on the hub, an admin runs `cb hub token issue --node {node}`;");
         println!("    save what it prints to secrets/hub-token here (mode 600). See `cb help hub`.");
     }
+    hook_secrets_step(&s, base, sets, opts.dry_run)?;
     let env = base.join(".env");
     let example = base.join(".env.example");
     if env.exists() {
@@ -205,6 +206,43 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
 
     println!("\nNot built yet (later engine versions add them here): tokens into secrets/, registering with the hub, `cb agents sync`, the tour.");
     println!("Run `cb doctor` any time to check this machine.");
+    Ok(())
+}
+
+/// On a machine that serves hooks (hub.hooks.listen), makes a random secret for each enabled hook
+/// that has none, in secrets/hooks/<name> (mode 600). Never prints a secret.
+fn hook_secrets_step(s: &Steps, base: &Path, sets: &[String], dry_run: bool) -> Result<()> {
+    use crate::hub::hooks;
+    let cfg = Config::load(base, sets)?;
+    let Ok(settings) = crate::hub::HubSettings::from_config(&cfg) else { return Ok(()) };
+    if settings.hooks_listen.is_none() {
+        return Ok(());
+    }
+    let hooks_base = settings.hooks_base.clone().unwrap_or_else(|| base.to_path_buf());
+    let same = hooks_base.canonicalize().ok() == base.canonicalize().ok();
+    for (name, h) in hooks::list(&hooks_base, &settings.hook_limits, &settings.default_sensitivity) {
+        let Ok(h) = h else {
+            s.note(&format!("hook {name}: its entry cannot be read; `cb doctor` says why"));
+            continue;
+        };
+        if !h.enabled || hooks::secret(&hooks_base, &name).is_some() {
+            continue;
+        }
+        let shown = format!("{}/{name}", hooks::SECRETS_DIR);
+        if !same {
+            s.note(&format!("hook {name} has no secret: create {shown} in {} (mode 600)", tilde(&hooks_base)));
+            continue;
+        }
+        s.doing(&format!("make a random secret for hook {name} in {shown} (mode 600); give it to the sender: `cat {shown}`"));
+        if !dry_run {
+            let path = hooks::secret_path(base, &name);
+            std::fs::create_dir_all(path.parent().expect("has a parent"))?;
+            util::set_mode(path.parent().expect("has a parent"), 0o700)?;
+            let bytes: [u8; 32] = rand::random();
+            std::fs::write(&path, hex::encode(bytes) + "\n")?;
+            util::set_mode(&path, 0o600)?;
+        }
+    }
     Ok(())
 }
 

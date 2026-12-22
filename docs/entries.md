@@ -41,7 +41,7 @@ field; each kind can add fields. `file` fixes the file name, as for a task's `de
 Formats: `string`, `id`, `date`, `number`, `boolean`, `list`, `map`, `link` and `links`.
 
 The engine ships default types (`entry`, `type`, `doc`, `note`, `project`, `task`, `ticket`, `adr`, `decisions`,
-`log`, `node`, `runtime`, `account`, `agent-type`, `skill`, `learning`, `profile`). A base adds its own in
+`log`, `node`, `runtime`, `account`, `agent-type`, `skill`, `learning`, `profile`, `hook`). A base adds its own in
 `data/types/<id>.md`. A base type with the same id replaces the engine's whole definition.
 
 - `cb types` lists every type and where it is defined.

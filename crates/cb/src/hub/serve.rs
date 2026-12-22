@@ -1,6 +1,8 @@
 //! `cb serve`: the hub's HTTP API. JSON in and out, a bearer token on every call but /v1/health.
 
-use super::store::{Actor, ChatPlace, ChatPlaceQuery, EventFilter, HubError, NewEvent, NewMessage, NewWork, StartSession, Store, WorkFilter};
+use super::store::{
+    Actor, ChatPlace, ChatPlaceQuery, EventFilter, HubError, NewEvent, NewMessage, NewWork, StartSession, Store, WorkFilter,
+};
 use super::HubSettings;
 use anyhow::{bail, Context, Result};
 use axum::extract::{Path, Query, State};
@@ -101,6 +103,22 @@ pub async fn run(settings: HubSettings) -> Result<()> {
         tokio::net::TcpListener::bind(&settings.listen).await.with_context(|| format!("cannot listen on {}", settings.listen))?;
     eprintln!("cb serve {}: listening on {}, lease {}s", env!("CARGO_PKG_VERSION"), listener.local_addr()?, settings.lease.num_seconds());
 
+    let hooks = match &settings.hooks_listen {
+        None => None,
+        Some(addr) => {
+            let base = settings.hooks_base.clone().with_context(|| {
+                "hub.hooks.listen is set, but there is no base to read hooks from: set hub.hooks.base to a copy of the base this user can read"
+            })?;
+            let l = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("cannot listen for hooks on {addr}"))?;
+            let n = super::hooks::list(&base, &settings.hook_limits, &settings.default_sensitivity)
+                .iter()
+                .filter(|(_, h)| h.as_ref().is_ok_and(|h| h.enabled))
+                .count();
+            eprintln!("cb serve: hooks on {} (POST /hooks/<name>), {n} enabled in {}", l.local_addr()?, base.display());
+            Some((l, base))
+        }
+    };
+
     let sweeper = store.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -116,13 +134,36 @@ pub async fn run(settings: HubSettings) -> Result<()> {
 
     // Open event streams never end on their own, so shutdown tells them to.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let feed = super::stream::Feed::start(store.clone(), stop_rx);
+    let feed = super::stream::Feed::start(store.clone(), stop_rx.clone());
+    let hooks_task = hooks.map(|(l, base)| {
+        let state = super::hooks::HooksState {
+            store: store.clone(),
+            base,
+            limits: settings.hook_limits.clone(),
+            default_sensitivity: settings.default_sensitivity.clone(),
+            limiter: Default::default(),
+        };
+        let mut stop = stop_rx.clone();
+        tokio::spawn(async move {
+            let r = axum::serve(l, super::hooks::router(state))
+                .with_graceful_shutdown(async move {
+                    let _ = stop.wait_for(|s| *s).await;
+                })
+                .await;
+            if let Err(e) = r {
+                eprintln!("cb serve: the hooks listener failed: {e}");
+            }
+        })
+    });
     axum::serve(listener, router(store, feed))
         .with_graceful_shutdown(async move {
             shutdown().await;
             let _ = stop_tx.send(true);
         })
         .await?;
+    if let Some(t) = hooks_task {
+        let _ = t.await;
+    }
     eprintln!("cb serve: stopped");
     Ok(())
 }

@@ -257,6 +257,7 @@ fn hub_end_to_end() {
     clearance(&env, b, u, &sam_token, &open_token);
     task_log(&env, b, u, &sam_token);
     let followers = streaming(&env, b, u, &sam_token);
+    hooks(&env, b, u, &sam_token);
     runner_runs(&env, u, &node_token);
 
     // Open streams do not hold up a graceful stop.
@@ -599,4 +600,96 @@ fn streaming(env: &Env, b: &Path, alex: &str, sam: &str) -> (Server, Server) {
     let s = wait_for(&sam_rx, "last one").join("\n");
     assert!(s.contains("live news") && !s.contains("live secret"), "streams respect clearance: {s}");
     (alex_follow, sam_follow)
+}
+
+fn hook_entry(name: &str, extra: &str) -> String {
+    format!("---\nid: {name}\ntype: hook\ntitle: {name}\ncreated: 2026-01-01\nupdated: 2026-01-01\n{extra}---\n\nA test hook.\n")
+}
+
+/// The hooks listener: a second `cb serve` on the same database, with hooks read from their own base.
+fn hooks(env: &Env, b: &Path, alex: &str, sam: &str) {
+    use hmac::{KeyInit, Mac};
+    let hb = tempfile::tempdir().unwrap();
+    let h = hb.path();
+    fs::write(h.join("config.yaml"), "version: 1\n").unwrap();
+    fs::create_dir_all(h.join("workflows/hooks")).unwrap();
+    fs::create_dir_all(h.join("secrets/hooks")).unwrap();
+    let entries = [
+        ("gh", "verify: github\nenabled: true\nevent: hook.github-push\nsensitivity: open\nproject: base\nevents: [push]\nrate: 2/m\n"),
+        ("tok", "verify: bearer\nenabled: true\nsensitivity: private\nmax_body: 64\n"),
+        ("off", "verify: bearer\nenabled: false\n"),
+        ("nosecret", "verify: bearer\nenabled: true\n"),
+        ("broken", "verify: md5\nenabled: true\n"),
+    ];
+    for (name, extra) in entries {
+        fs::write(h.join(format!("workflows/hooks/{name}.md")), hook_entry(name, extra)).unwrap();
+    }
+    for name in ["gh", "tok", "off", "broken"] {
+        fs::write(h.join(format!("secrets/hooks/{name}")), format!("secret-{name}\n")).unwrap();
+    }
+    let api = free_port();
+    let hooks_port = free_port();
+    let _server = Server(
+        env.cmd(h, "", &["serve", "--listen", &format!("127.0.0.1:{api}"), "--set", &format!("hub.hooks.listen=127.0.0.1:{hooks_port}")])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("the hooks listener", 10, || std::net::TcpStream::connect(("127.0.0.1", hooks_port)).is_ok());
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let url = |name: &str| format!("http://127.0.0.1:{hooks_port}/hooks/{name}");
+    let sign = |secret: &str, body: &str| {
+        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        m.update(body.as_bytes());
+        format!("sha256={}", hex::encode(m.finalize().into_bytes()))
+    };
+    let github = |event: &str, body: &str, sig: &str| {
+        let r = agent
+            .post(url("gh"))
+            .header("X-GitHub-Event", event)
+            .header("X-Hub-Signature-256", sig)
+            .header("Content-Type", "application/json")
+            .send(body)
+            .unwrap();
+        r.status().as_u16()
+    };
+    let bearer = |name: &str, token: &str, body: &str| {
+        agent.post(url(name)).header("Authorization", format!("Bearer {token}")).send(body).unwrap().status().as_u16()
+    };
+
+    // Nothing but POST /hooks/<name> is served, and a missing, disabled, broken or secretless hook looks the same.
+    assert_eq!(agent.get(format!("http://127.0.0.1:{hooks_port}/v1/health")).call().unwrap().status().as_u16(), 404);
+    assert_eq!(agent.get(url("gh")).call().unwrap().status().as_u16(), 405);
+    for name in ["missing", "off", "nosecret", "broken", "..%2Fsecrets"] {
+        assert_eq!(bearer(name, &format!("secret-{name}"), "{}"), 404, "{name}");
+    }
+
+    let push = r#"{"ref":"refs/heads/main","repository":{"full_name":"someone/project"},"sender":{"login":"someone"},"head_commit":{"id":"abc","message":"Fix the parser\n\nmore"},"commits":[{}]}"#;
+    assert_eq!(github("push", push, "sha256=00"), 401, "a bad signature");
+    assert_eq!(github("push", push, &sign("secret-other", push)), 401, "the wrong secret");
+    assert_eq!(github("push", push, &sign("secret-gh", push)), 202);
+    assert_eq!(github("ping", "{}", &sign("secret-gh", "{}")), 202, "an event type not listed is accepted and dropped");
+    assert_eq!(github("push", push, &sign("secret-gh", push)), 429, "rate 2/m");
+
+    assert_eq!(bearer("tok", "wrong", "{}"), 401);
+    assert_eq!(bearer("tok", "secret-tok", &"x".repeat(100)), 413);
+    assert_eq!(bearer("tok", "secret-tok", r#"{"state":"arrived","where":"home"}"#), 202);
+
+    let ev = env.ok(b, alex, &["events", "--kind", "hook.*", "--json"]);
+    let ev: Vec<serde_json::Value> = serde_json::from_str(&ev).unwrap();
+    assert_eq!(ev.len(), 2, "{ev:?}");
+    assert_eq!(ev[0]["kind"], "hook.github-push");
+    assert_eq!(ev[0]["actor"], "hook:gh");
+    assert_eq!(ev[0]["sensitivity"], "open");
+    assert_eq!(ev[0]["data"]["repository"], "someone/project");
+    assert_eq!(ev[0]["data"]["message"], "Fix the parser…", "the first line only");
+    assert_eq!(ev[0]["data"]["project"], "base");
+    assert_eq!(ev[1]["kind"], "hook.tok");
+    assert_eq!(ev[1]["data"]["state"], "arrived");
+    let sams = env.ok(b, sam, &["events", "--kind", "hook.*"]);
+    assert!(sams.contains("hook.github-push") && !sams.contains("hook.tok"), "private hook events stay private: {sams}");
+
+    // Hook entries and secrets are read per call: disabling needs no restart.
+    fs::write(h.join("workflows/hooks/tok.md"), hook_entry("tok", "verify: bearer\nenabled: false\n")).unwrap();
+    assert_eq!(bearer("tok", "secret-tok", "{}"), 404);
 }

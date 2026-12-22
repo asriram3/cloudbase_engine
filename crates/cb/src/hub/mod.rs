@@ -7,6 +7,7 @@
 pub mod admin;
 pub mod client;
 pub mod commands;
+pub mod hooks;
 pub mod mcp;
 pub mod serve;
 pub mod store;
@@ -49,6 +50,12 @@ pub struct HubSettings {
     pub database: String,
     pub lease: chrono::Duration,
     pub heartbeat: chrono::Duration,
+    /// `hub.hooks.listen`: the public listener for incoming webhooks, off when unset.
+    pub hooks_listen: Option<String>,
+    /// Where hook entries and their secrets are read: `hub.hooks.base`, else the base `cb serve` runs in.
+    pub hooks_base: Option<std::path::PathBuf>,
+    pub hook_limits: hooks::Limits,
+    pub default_sensitivity: String,
 }
 
 impl HubSettings {
@@ -58,6 +65,17 @@ impl HubSettings {
             database: cfg.get_str("hub.database").unwrap_or_else(|| DEFAULT_DATABASE.into()),
             lease: parse_duration(&cfg.get_str("work.lease").unwrap_or_else(|| "10m".into()))?,
             heartbeat: parse_duration(&cfg.get_str("work.heartbeat").unwrap_or_else(|| "2m".into()))?,
+            hooks_listen: cfg.get_str("hub.hooks.listen").filter(|l| !l.trim().is_empty()),
+            hooks_base: cfg.path("hub.hooks.base").or_else(|| cfg.has_base().then(|| cfg.base.clone())),
+            hook_limits: hooks::Limits {
+                max_body: match cfg.get_str("hub.hooks.max_body") {
+                    Some(t) => hooks::parse_size(&t).map_err(anyhow::Error::msg)?,
+                    None => hooks::DEFAULT_MAX_BODY,
+                },
+                rate: hooks::Rate::parse(&cfg.get_str("hub.hooks.rate").unwrap_or_else(|| hooks::DEFAULT_RATE.into()))
+                    .map_err(anyhow::Error::msg)?,
+            },
+            default_sensitivity: cfg.get_str("sensitivity.default").unwrap_or_else(|| store::DEFAULT_SENSITIVITY.into()),
         })
     }
 }

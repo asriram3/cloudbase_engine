@@ -8,7 +8,9 @@
    `fleet/nodes/` entry whose id or `hostname` field matches the hostname, or `--node <name>`.
    `--repos-root` sets the repos folder (default: the base's parent folder).
 3. **Node entry:** creates `fleet/nodes/<node>.md` if there is none.
-4. **Secrets:** creates `secrets/` (mode 700), and `.env` from `.env.example` (mode 600) if missing.
+4. **Secrets:** creates `secrets/` (mode 700), and `.env` from `.env.example` (mode 600) if missing. On a machine
+   that serves hooks (`hub.hooks.listen`), makes a random secret in `secrets/hooks/<name>` (mode 600) for each
+   enabled hook that has none, and says how to read it for the sender (see `cb help hooks`).
 5. **Git:** makes sure `config.local.yaml`, `.env`, `secrets/` and `.cb/` are git-ignored, adding lines to `.gitignore`
    if not.
 6. **Pointer:** writes the base's absolute path to `$XDG_CONFIG_HOME/cloudbase/base` (default
