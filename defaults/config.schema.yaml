@@ -45,9 +45,18 @@ budgets:
     reserve: { type: percent, description: Share of each account kept back for the user. }
 chat:
   type: map
+  description: "The chat adapter, `cb chat`. See `cb help chat`."
   keys:
-    adapter: { type: string }
-    server: { type: string }
+    adapter: { type: string, values: [discord, console], description: "The chat the base talks through; unset means none." }
+    server: { type: string, description: "Discord: the server (guild) id." }
+    category: { type: string, description: "Discord: a category id to make project channels in." }
+    token_file: { type: path, description: "The bot token file, relative to the base (default secrets/discord-bot-token)." }
+    role: { type: string, description: "The role people's messages are addressed to (default dispatcher)." }
+    allow: { type: list, description: "Chat user ids whose messages are relayed; everyone else is ignored." }
+    events: { type: list, description: "Event kinds or families (hook.*) posted besides messages." }
+    post_up_to: { type: string, values: [open, personal], description: "Highest sensitivity posted in full; above it only a pointer. Private is never posted." }
+    sensitivity: { type: string, values: [open, personal, private], description: "Sensitivity of messages relayed from the chat." }
+    home: { type: string, description: "The channel for posts that belong to no project (default hub)." }
 sensitivity:
   type: map
   keys:

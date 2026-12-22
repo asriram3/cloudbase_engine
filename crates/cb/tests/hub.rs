@@ -258,6 +258,7 @@ fn hub_end_to_end() {
     task_log(&env, b, u, &sam_token);
     let followers = streaming(&env, b, u, &sam_token);
     hooks(&env, b, u, &sam_token);
+    chat_adapter(&env, u, &node_token, &sam_token);
     runner_runs(&env, u, &node_token);
 
     // Open streams do not hold up a graceful stop.
@@ -692,4 +693,181 @@ fn hooks(env: &Env, b: &Path, alex: &str, sam: &str) {
     // Hook entries and secrets are read per call: disabling needs no restart.
     fs::write(h.join("workflows/hooks/tok.md"), hook_entry("tok", "verify: bearer\nenabled: false\n")).unwrap();
     assert_eq!(bearer("tok", "secret-tok", "{}"), 404);
+}
+
+/// A running `cb chat` with the console adapter: JSON lines in and out.
+struct ChatProc {
+    child: Server,
+    out: std::sync::mpsc::Receiver<serde_json::Value>,
+    err: std::sync::mpsc::Receiver<String>,
+}
+
+impl ChatProc {
+    fn start(env: &Env, dir: &Path, token: &str) -> ChatProc {
+        use std::io::BufRead;
+        let mut child = env.cmd(dir, token, &["chat"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let (otx, out) = std::sync::mpsc::channel();
+        let (etx, err) = std::sync::mpsc::channel();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            for l in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = otx.send(serde_json::from_str(&l).unwrap_or(serde_json::Value::String(l)));
+            }
+        });
+        std::thread::spawn(move || {
+            for l in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = etx.send(l);
+            }
+        });
+        let p = ChatProc { child: Server(child), out, err };
+        p.wait_err("following the hub's events");
+        p
+    }
+
+    fn wait_err(&self, want: &str) -> String {
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while Instant::now() < until {
+            if let Ok(l) = self.err.recv_timeout(Duration::from_millis(100)) {
+                if l.contains(want) {
+                    return l;
+                }
+                seen.push(l);
+            }
+        }
+        panic!("cb chat never said {want:?}; it said {seen:?}");
+    }
+
+    /// Reads output lines until one has `key`; returns it and the ones before it.
+    fn wait(&self, key: &str) -> (serde_json::Value, Vec<serde_json::Value>) {
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut before = Vec::new();
+        while Instant::now() < until {
+            if let Ok(v) = self.out.recv_timeout(Duration::from_millis(100)) {
+                if v.get(key).is_some() {
+                    return (v, before);
+                }
+                before.push(v);
+            }
+        }
+        let err: Vec<String> = self.err.try_iter().collect();
+        panic!("cb chat never printed {key:?}; it printed {before:?}, and on stderr {err:?}");
+    }
+
+    fn say(&mut self, line: serde_json::Value) {
+        let stdin = self.child.0.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn quiet(&self) -> Vec<serde_json::Value> {
+        let mut got = Vec::new();
+        while let Ok(v) = self.out.recv_timeout(Duration::from_millis(700)) {
+            got.push(v);
+        }
+        got
+    }
+}
+
+/// `cb chat` against the real hub, with the console adapter in place of Discord.
+fn chat_adapter(env: &Env, alex: &str, personal_node: &str, sam: &str) {
+    let cb_dir = tempfile::tempdir().unwrap();
+    let c = cb_dir.path();
+    // A node cleared for private sees that private things happened, so it can post pointers to them.
+    env.ok(c, "", &["hub", "node", "add", "chatbox", "--clearance", "private"]);
+    let o = env.cmd(c, "", &["hub", "token", "issue", "--node", "chatbox"]).output().unwrap();
+    let node = String::from_utf8(o.stdout).unwrap().trim().to_string();
+    let node = node.as_str();
+    fs::write(
+        c.join("config.yaml"),
+        "version: 1\nchat:\n  adapter: console\n  allow: [\"42\"]\n  events: [work.done, work.failed, hook.*]\n",
+    )
+    .unwrap();
+    assert!(env.fails(c, sam, &["chat"]).contains("needs a node token"), "a user token is refused");
+
+    // A node with personal clearance never even sees private messages.
+    {
+        let chat = ChatProc::start(env, c, personal_node);
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("config.yaml"), "version: 1\n").unwrap();
+        env.ok(d.path(), alex, &["msg", "send", "task:hidden-1", "--sensitivity", "private", "the", "secret"]);
+        assert!(chat.quiet().is_empty(), "nothing posted");
+    }
+    let mut chat = ChatProc::start(env, c, node);
+
+    // A message to a task makes its project's channel and the task's thread, once.
+    let d = tempfile::tempdir().unwrap();
+    let dp = d.path();
+    fs::write(dp.join("config.yaml"), "version: 1\n").unwrap();
+    fs::write(dp.join("config.local.yaml"), "node: box1\n").unwrap();
+    env.ok(dp, alex, &["work", "add", "Ship the adapter", "--role", "builder", "--id", "chatp-1", "--kind", "task", "--project", "chatp"]);
+    env.ok(dp, alex, &["msg", "send", "task:chatp-1", "hello", "thread"]);
+    let (post, before) = chat.wait("post");
+    let channel = before.iter().find(|v| v.get("channel").is_some()).expect("a channel was made");
+    assert_eq!(channel["name"], "chatp");
+    let thread = before.iter().find(|v| v.get("thread").is_some()).expect("a thread was made");
+    assert_eq!(thread["name"], "chatp-1: Ship the adapter");
+    assert_eq!(thread["channel"], channel["channel"]);
+    let t = thread["thread"].as_str().unwrap().to_string();
+    assert_eq!(post["post"], t.as_str());
+    assert_eq!(post["text"], "**user:alex**: hello thread");
+
+    // Private content stays out of the chat: only a pointer.
+    env.ok(dp, alex, &["msg", "send", "task:chatp-1", "--sensitivity", "private", "the", "secret"]);
+    let (post, before) = chat.wait("post");
+    assert!(before.is_empty(), "no new thread: {before:?}");
+    let text = post["text"].as_str().unwrap();
+    assert!(text.contains("private message") && text.contains("cb msg show") && !text.contains("secret"), "{text}");
+
+    // A person in the thread reaches the dispatcher, with the task and where to answer.
+    env.ok(dp, alex, &["roster", "add", "dispatcher"]);
+    env.ok(dp, alex, &["join", "--role", "dispatcher"]);
+    chat.say(serde_json::json!({ "place": t, "message": "m1", "user": "7", "name": "Stranger", "text": "let me in" }));
+    chat.say(serde_json::json!({ "place": "c-elsewhere", "message": "m2", "user": "42", "name": "Alex", "text": "not for the bot" }));
+    chat.say(serde_json::json!({ "place": t, "message": "m3", "user": "42", "name": "Alex", "text": "please review it" }));
+    let (ack, _) = chat.wait("ack");
+    assert_eq!(ack["ack"], "m3", "only the allowed user's message in the thread is relayed");
+    let inbox = env.ok(dp, alex, &["msg", "inbox"]);
+    assert!(inbox.contains("(console:42 (Alex)) -> role:dispatcher [chatp-1]: please review it"), "{inbox}");
+    let reply_to = format!("chat:console.{t}.m3");
+    assert!(inbox.contains(&format!("answer with: cb msg send {reply_to}")), "{inbox}");
+    assert!(!inbox.contains("let me in") && !inbox.contains("not for the bot"), "{inbox}");
+
+    // The dispatcher answers where the person wrote.
+    env.ok(dp, alex, &["msg", "send", &reply_to, "on", "it"]);
+    let (post, _) = chat.wait("post");
+    assert_eq!(post["post"], t.as_str());
+    assert_eq!(post["reply_to"], "m3");
+    assert!(post["text"].as_str().unwrap().ends_with(": on it"), "{post}");
+
+    // Chosen events go to the task's thread; others are left out.
+    env.ok(dp, alex, &["log", "--kind", "log.note", "--task", "chatp-1", "not posted"]);
+    env.ok(dp, alex, &["work", "claim", "chatp-1"]);
+    env.ok(dp, alex, &["work", "done", "chatp-1", "--result", "shipped"]);
+    let (post, before) = chat.wait("post");
+    assert_eq!(post["post"], t.as_str());
+    assert_eq!(post["text"], "✅ **chatp-1** done: shipped");
+    assert!(before.is_empty(), "{before:?}");
+    env.ok(dp, alex, &["leave"]);
+
+    // A restart picks up after the last event it handled and keeps the map.
+    drop(chat);
+    let chat = ChatProc::start(env, c, node);
+    assert!(chat.quiet().is_empty(), "nothing old is posted again");
+    env.ok(dp, alex, &["msg", "send", "task:chatp-1", "after", "restart"]);
+    let (post, before) = chat.wait("post");
+    assert!(before.is_empty() && post["post"] == t.as_str(), "the same thread: {before:?} {post}");
+
+    // Only nodes and admins read or change the map.
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let places = |token: &str| {
+        agent.get(format!("{}/v1/chat/places?adapter=console", env.url)).header("Authorization", format!("Bearer {token}")).call().unwrap()
+    };
+    assert_eq!(places(sam).status().as_u16(), 403);
+    let mut ok = places(node);
+    assert_eq!(ok.status().as_u16(), 200);
+    let map: Vec<serde_json::Value> = ok.body_mut().read_json().unwrap();
+    assert!(map.iter().any(|p| p["kind"] == "task" && p["key"] == "chatp-1" && p["place"] == t.as_str()), "{map:?}");
+    assert!(env.fails(dp, sam, &["msg", "show", "999999"]).contains("no message 999999"));
 }

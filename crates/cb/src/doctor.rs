@@ -88,6 +88,7 @@ pub fn run(base: &Path, found_by: FoundBy, sets: &[String]) -> bool {
 
     hub_checks(&mut d, &cfg);
     hooks_checks(&mut d, &cfg);
+    chat_checks(&mut d, &cfg);
     runner_checks(&mut d, &cfg);
 
     println!("\nSecrets");
@@ -237,6 +238,25 @@ fn hooks_checks(d: &mut Doctor, cfg: &Config) {
                 }
             }
         }
+    }
+}
+
+/// Only when a chat adapter is set (chat.adapter). Problems fail: `cb chat` would not start.
+fn chat_checks(d: &mut Doctor, cfg: &Config) {
+    println!("\nChat (cb help chat)");
+    if cfg.get_str("chat.adapter").is_none_or(|a| a.trim().is_empty()) {
+        d.say(Status::Ok, "no chat adapter set (chat.adapter)");
+        return;
+    }
+    for (good, msg) in crate::chat::doctor_lines(cfg) {
+        d.say(
+            match good {
+                Some(true) => Status::Ok,
+                Some(false) => Status::Fail,
+                None => Status::Warn,
+            },
+            &msg,
+        );
     }
 }
 

@@ -139,6 +139,7 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
         println!("    save what it prints to secrets/hub-token here (mode 600). See `cb help hub`.");
     }
     hook_secrets_step(&s, base, sets, opts.dry_run)?;
+    chat_step(&s, base, sets);
     let env = base.join(".env");
     let example = base.join(".env.example");
     if env.exists() {
@@ -244,6 +245,32 @@ fn hook_secrets_step(s: &Steps, base: &Path, sets: &[String], dry_run: bool) -> 
         }
     }
     Ok(())
+}
+
+/// When the base uses a chat adapter: says what is still needed for `cb chat`. Never asks for or
+/// writes the bot token itself; the person pastes it into the file.
+fn chat_step(s: &Steps, base: &Path, sets: &[String]) {
+    let Ok(cfg) = Config::load(base, sets) else { return };
+    if cfg.get_str("chat.adapter").as_deref() != Some("discord") {
+        return;
+    }
+    let token =
+        crate::chat::ChatSettings::from_config(&cfg).map(|c| c.token_file).unwrap_or_else(|_| base.join(crate::chat::DEFAULT_TOKEN_FILE));
+    let shown = rel(base, &token);
+    if token.exists() {
+        s.kept(&format!("{shown} exists (the Discord bot token; only the machine running `cb chat` needs it)"));
+        if util::mode(&token).is_some_and(|m| m & 0o077 != 0) {
+            s.note(&format!("{shown} can be read by others; run `chmod 600 {shown}`"));
+        }
+        return;
+    }
+    println!("  - no {shown}. On the machine that runs `cb chat` (see `cb help chat`):");
+    println!("    1. https://discord.com/developers/applications > New Application; on Bot, Reset Token and copy it.");
+    println!("    2. On Bot, turn on the Message Content intent (Server Members and Presence are not needed).");
+    println!("    3. Invite the bot: {}", crate::chat::discord::invite_url("<application id>"));
+    println!("       (the application id is on General Information).");
+    println!("    4. Save the token: paste it into {shown}, then `chmod 600 {shown}`.");
+    println!("    5. Set chat.server (the server id) and chat.allow (your user id) in config.yaml, then run `cb doctor`.");
 }
 
 /// The pointer that lets `cb` find this base from any folder. Replaced only when missing or stale.

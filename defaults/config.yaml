@@ -60,6 +60,23 @@ workspace:
   # Link ~/.codex/AGENTS.md to the generated file when Codex is installed and has none of its own.
   codex: true
 
+# `cb chat`: the chat adapter, off until chat.adapter is set (discord). See `cb help chat`.
+chat:
+  # server: "<Discord server id>"
+  token_file: secrets/discord-bot-token
+  # People's messages go to this role, as hub messages.
+  role: dispatcher
+  # Chat user ids whose messages are relayed. Nobody's, until you add yours.
+  allow: []
+  # Posted besides hub messages to tasks and to chat places.
+  events: [work.done, work.failed, sync.conflict, hook.*]
+  # The highest sensitivity posted in full (open or personal); above it only a pointer.
+  post_up_to: personal
+  # The sensitivity of messages relayed from the chat.
+  sensitivity: personal
+  # The channel for posts that belong to no project.
+  home: hub
+
 budgets:
   reserve: 20%
 

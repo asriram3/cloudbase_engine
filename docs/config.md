@@ -33,7 +33,10 @@ Maps merge key by key; anything else is replaced whole.
 | `hub.hooks.max_body`, `hub.hooks.rate` | either | Defaults for hooks that set no limits: largest body (`1m`) and accepted calls per period (`60/m`). |
 | `work.lease`, `work.heartbeat` | either | Durations such as `10m`, `2m`. |
 | `budgets.reserve` | either | A percentage such as `20%`. |
-| `chat.adapter`, `chat.server` | either | The chat the base talks through. |
+| `chat.adapter`, `chat.server`, `chat.category` | config.yaml | The chat the base talks through (`discord`), its server id, and a category for project channels. See `cb help chat`. |
+| `chat.allow`, `chat.role`, `chat.events` | config.yaml | Chat user ids whose messages are relayed, the role they go to (`dispatcher`), and the events posted. |
+| `chat.post_up_to`, `chat.sensitivity`, `chat.home` | config.yaml | Highest sensitivity posted in full (`personal`), the sensitivity of relayed messages, the channel for posts with no project (`hub`). |
+| `chat.token_file` | either | The bot token file, relative to the base (default `secrets/discord-bot-token`). |
 | `sensitivity.default` | either | `open`, `personal` or `private`. |
 | `apps.<name>` | either | Each app's own settings. |
 | `lint.exclude`, `lint.not_entries` | either | What `cb lint` skips. |

@@ -14,6 +14,8 @@
   (warnings only);
 - hooks: on a machine with `hub.hooks.listen`, the address, that every hook entry reads, and that every enabled
   hook has a private secret in `secrets/hooks/` (see `cb help hooks`);
+- the chat, when `chat.adapter` is set: the adapter, `chat.server`, the bot token file there and private (never
+  printed), and a warning when `chat.allow` is empty (see `cb help chat`);
 - the runner, when `runner.enabled` is true: each of `runner.runtimes` has an adapter and its program
   (e.g. `claude`) is found, and the worktree folder is git-ignored (see `cb help runner`);
 - `cb lint`: errors and warnings across all entries.

@@ -11,6 +11,11 @@ Group=cloudbase
 # Settings come from engine defaults plus CLOUDBASE_* variables: the hub's user needs no base.
 # Set the listen address to the hub's private-network address, never a public one.
 Environment=CLOUDBASE_HUB__LISTEN=127.0.0.1:7400
+# Incoming webhooks (see `cb help hooks`): a second listener for POST /hooks/<name> only, reached
+# through the reverse proxy, and a folder this user can read holding workflows/hooks/ and
+# secrets/hooks/ (ProtectHome= hides /home, so keep it elsewhere, e.g. under /srv).
+#Environment=CLOUDBASE_HUB__HOOKS__LISTEN=127.0.0.1:7401
+#Environment=CLOUDBASE_HUB__HOOKS__BASE=/srv/cloudbase/hooks-base
 ExecStart=/usr/local/bin/cb serve
 WorkingDirectory=/
 Restart=on-failure

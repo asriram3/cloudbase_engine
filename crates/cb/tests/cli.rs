@@ -375,3 +375,38 @@ fn setup_makes_hook_secrets_and_doctor_checks_hooks() {
     assert_eq!(fs::read_to_string(target.join("secrets/hooks/gh")).unwrap(), secret);
     assert!(cb(&target, &["lint"]).status.success(), "hook entries pass lint: {}", text(&cb(&target, &["lint"])));
 }
+
+#[test]
+fn setup_and_doctor_explain_the_chat() {
+    let d = tempfile::tempdir().unwrap();
+    let target = d.path().join("b");
+    assert!(cb(d.path(), &["init", target.to_str().unwrap()]).status.success());
+    git_init(&target);
+    let o = cb(&target, &["doctor"]);
+    assert!(text(&o).contains("no chat adapter set (chat.adapter)"), "{}", text(&o));
+
+    let cfg = fs::read_to_string(target.join("config.yaml")).unwrap();
+    fs::write(target.join("config.yaml"), format!("{cfg}\nchat:\n  adapter: discord\n  server: \"123456789012345678\"\n")).unwrap();
+    let o = cb(&target, &["setup", "--node", "box"]);
+    let t = text(&o);
+    assert!(t.contains("Message Content intent") && t.contains("permissions=309237714000"), "{t}");
+    let o = cb(&target, &["doctor"]);
+    let t = text(&o);
+    assert!(!o.status.success() && t.contains("no bot token at"), "{t}");
+    assert!(t.contains("chat.allow is empty"), "{t}");
+
+    fs::write(target.join("secrets/discord-bot-token"), "not-a-real-token\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(target.join("secrets/discord-bot-token"), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let o = cb(&target, &["doctor"]);
+    let t = text(&o);
+    assert!(o.status.success() && t.contains("bot token in") && !t.contains("not-a-real-token"), "never printed: {t}");
+    assert!(cb(&target, &["config", "check"]).status.success(), "{}", text(&cb(&target, &["config", "check"])));
+
+    let o = cb(&target, &["--set", "chat.post_up_to=private", "doctor"]);
+    assert!(text(&o).contains("private content is never posted"), "{}", text(&o));
+    assert!(cb(&target, &["help", "chat"]).status.success() && cb(&target, &["help", "hooks"]).status.success());
+}
