@@ -39,7 +39,7 @@ The hub is deterministic code with no AI in it. Only the engine touches the tabl
 | `cb msg show <id>` | one message by id, without marking it read |
 | `cb events` | the record (`--kind work.*`, `--work`, `--task`, `--since`); `--follow` keeps printing new events live |
 | `cb task log <task>` | render the task's `log.md` from its events; `--write` puts it in the task folder |
-| `cb mcp` | the same operations as MCP tools for agents, on stdin/stdout |
+| `cb mcp` | the same operations as MCP tools for agents, on stdin/stdout (or over HTTP: [MCP over HTTP](#mcp-over-http)) |
 | `cb serve` | run the hub |
 | `cb hub ...` | admin straight on the database (below) |
 
@@ -184,6 +184,30 @@ JSON in and out, `Authorization: Bearer <token>`; errors are `{"error": "..."}` 
 | `GET /v1/chat/cursors/{adapter}`, `POST /v1/chat/cursors/{adapter}` | `{last_event}`: how far the chat adapter has read the events (nodes and admins only) |
 | `GET /v1/tasks/{id}/log` | `?sensitivity=&format=md\|json` |
 | `GET /v1/inbox` | `?session=&peek=` |
+| `POST /mcp`, `DELETE /mcp` | MCP over HTTP (below) |
+
+## MCP over HTTP
+
+`cb serve` also serves the MCP tools of `cb mcp` itself, at `POST /mcp` on its private address, in MCP's
+streamable HTTP transport. A runtime in a container, or on a machine without the `cb` binary, can then use the
+hub with just its URL and a token:
+
+```json
+{ "mcpServers": { "cloudbase": { "type": "http", "url": "http://hub.example:7400/mcp",
+                                 "headers": { "Authorization": "Bearer cbt_..." } } } }
+```
+
+- Every request carries `Authorization: Bearer <token>`: a node's token for a runtime (then `join` takes slots on
+  that node by default), or a user's. The tools act as that token, under its clearance, exactly as `cb mcp` does.
+- `initialize` answers with an `Mcp-Session-Id` header, which the client sends back on every later request. A
+  session belongs to the token that started it: any other token, or an unknown or expired id, gets 404, and the
+  client initializes again.
+- Answers are plain JSON, one per request (batches are refused). Notifications get 202. `GET /mcp` answers 405:
+  the hub sends nothing unasked; `events_wait` is how to wait for events.
+- `DELETE /mcp` ends the MCP session and the hub session it joined, so the slot frees at once.
+- While a client keeps calling, the hub renews the lease of the hub session it joined, every `work.heartbeat`,
+  as `cb mcp` does in the background. An MCP session unused for 30 minutes is forgotten: its lease then lapses
+  and its held work goes back to the queue. There is no session file: `join` first in each MCP session.
 
 ## Not yet
 

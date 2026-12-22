@@ -259,6 +259,7 @@ fn hub_end_to_end() {
     let followers = streaming(&env, b, u, &sam_token);
     hooks(&env, b, u, &sam_token);
     chat_adapter(&env, u, &node_token, &sam_token);
+    mcp_over_http(&env, b, u, &node_token, &sam_token);
     runner_runs(&env, u, &node_token);
 
     // Open streams do not hold up a graceful stop.
@@ -870,4 +871,71 @@ fn chat_adapter(env: &Env, alex: &str, personal_node: &str, sam: &str) {
     let map: Vec<serde_json::Value> = ok.body_mut().read_json().unwrap();
     assert!(map.iter().any(|p| p["kind"] == "task" && p["key"] == "chatp-1" && p["place"] == t.as_str()), "{map:?}");
     assert!(env.fails(dp, sam, &["msg", "show", "999999"]).contains("no message 999999"));
+}
+
+/// `POST /mcp` on the hub: the same tools as `cb mcp`, over HTTP with a token.
+fn mcp_over_http(env: &Env, b: &Path, alex: &str, node: &str, sam: &str) {
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let url = format!("{}/mcp", env.url);
+    let call = |token: &str, session: Option<&str>, body: serde_json::Value| {
+        let mut req = agent.post(&url).header("Accept", "application/json, text/event-stream");
+        if !token.is_empty() {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        if let Some(s) = session {
+            req = req.header("Mcp-Session-Id", s);
+        }
+        let mut r = req.send_json(&body).unwrap();
+        let status = r.status().as_u16();
+        let sid = r.headers().get("mcp-session-id").map(|v| v.to_str().unwrap().to_string());
+        let v: serde_json::Value = r.body_mut().read_json().unwrap_or(serde_json::Value::Null);
+        (status, sid, v)
+    };
+    let tool = |session: &str, id: i64, name: &str, args: serde_json::Value| {
+        let (status, _, v) = call(
+            node,
+            Some(session),
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": args } }),
+        );
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["result"]["isError"], false, "{name}: {v}");
+        serde_json::from_str::<serde_json::Value>(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let init = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } } });
+
+    assert_eq!(call("", None, init.clone()).0, 401);
+    assert_eq!(call("cbt_nope", None, init.clone()).0, 401);
+    let (status, sid, v) = call(node, None, init.clone());
+    assert_eq!(status, 200);
+    assert_eq!(v["result"]["serverInfo"]["name"], "cloudbase");
+    let sid = sid.expect("initialize answers with an Mcp-Session-Id");
+    assert_eq!(call(node, Some(&sid), serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).0, 202);
+    assert_eq!(call(node, None, serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).0, 400, "a session is needed");
+    assert_eq!(
+        call(sam, Some(&sid), serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).0,
+        404,
+        "another token's session"
+    );
+    let (_, _, v) = call(node, Some(&sid), serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
+    assert!(v["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "work_next"), "{v}");
+
+    // Join on the token's own node, claim, finish.
+    let joined = tool(&sid, 3, "join", serde_json::json!({ "role": "mcpworker", "new": true }));
+    assert!(joined["instance"].as_str().unwrap().starts_with("mcpworker.claude.box1."), "{joined}");
+    tool(&sid, 4, "work_add", serde_json::json!({ "title": "Over HTTP", "role": "mcpworker", "id": "mcp-1" }));
+    let next = tool(&sid, 5, "work_next", serde_json::json!({}));
+    assert_eq!(next["work"]["id"], "mcp-1", "{next}");
+    let done = tool(&sid, 6, "work_finish", serde_json::json!({ "id": "mcp-1", "outcome": "done", "result": "fine" }));
+    assert_eq!(done["status"], "done");
+    let who = tool(&sid, 7, "whoami", serde_json::json!({}));
+    assert_eq!(who["session"], joined["session"]);
+
+    assert_eq!(agent.get(&url).header("Authorization", format!("Bearer {node}")).call().unwrap().status().as_u16(), 405);
+    let r = agent.delete(&url).header("Authorization", format!("Bearer {node}")).header("Mcp-Session-Id", &sid).call().unwrap();
+    assert_eq!(r.status().as_u16(), 204);
+    assert_eq!(call(node, Some(&sid), serde_json::json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/list" })).0, 404, "ended");
+    let roster = env.ok(b, alex, &["roster", "--json"]);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&roster).unwrap();
+    let slot = rows.iter().find(|r| r["id"] == joined["instance"]).unwrap();
+    assert!(slot["session"].is_null(), "ending the MCP session ends its hub session: {slot}");
 }

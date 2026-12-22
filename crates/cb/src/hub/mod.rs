@@ -9,6 +9,7 @@ pub mod client;
 pub mod commands;
 pub mod hooks;
 pub mod mcp;
+pub mod mcp_http;
 pub mod serve;
 pub mod store;
 pub mod stream;

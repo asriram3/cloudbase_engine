@@ -66,7 +66,7 @@ pub async fn pending_migrations(store: &Store) -> Result<Vec<i64>> {
     Ok(super::MIGRATOR.iter().map(|m| m.version).filter(|v| !applied.contains(v)).collect())
 }
 
-pub fn router(store: Store, feed: super::stream::Feed) -> Router {
+pub fn router(store: Store, feed: super::stream::Feed, mcp: super::mcp_http::McpHttp) -> Router {
     let stream = Router::new().route("/v1/events/stream", get(super::stream::handler)).with_state(feed);
     Router::new()
         .route("/v1/health", get(health))
@@ -90,6 +90,7 @@ pub fn router(store: Store, feed: super::stream::Feed) -> Router {
         .route("/v1/tasks/{id}/log", get(task_log))
         .with_state(store)
         .merge(stream)
+        .merge(super::mcp_http::router(mcp))
 }
 
 pub async fn run(settings: HubSettings) -> Result<()> {
@@ -155,7 +156,14 @@ pub async fn run(settings: HubSettings) -> Result<()> {
             }
         })
     });
-    axum::serve(listener, router(store, feed))
+    // The MCP tools reach the hub's own API on its listen address (loopback when it binds every address).
+    let mut own = listener.local_addr()?;
+    if own.ip().is_unspecified() {
+        own.set_ip(if own.is_ipv4() { std::net::Ipv4Addr::LOCALHOST.into() } else { std::net::Ipv6Addr::LOCALHOST.into() });
+    }
+    let mcp = super::mcp_http::McpHttp::new(store.clone(), format!("http://{own}"))?;
+    mcp.keep_alive(std::time::Duration::from_secs(settings.heartbeat.num_seconds().max(5) as u64));
+    axum::serve(listener, router(store, feed, mcp))
         .with_graceful_shutdown(async move {
             shutdown().await;
             let _ = stop_tx.send(true);
