@@ -14,6 +14,7 @@ use std::sync::Arc;
 use twilight_gateway::{Event, EventTypeFlags, Intents, Shard, ShardId, ShardState, StreamExt as _};
 use twilight_http::error::ErrorType;
 use twilight_http::request::channel::reaction::RequestReactionType;
+use twilight_model::channel::message::AllowedMentions;
 use twilight_model::channel::thread::AutoArchiveDuration;
 use twilight_model::channel::ChannelType;
 use twilight_model::id::marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker};
@@ -166,8 +167,11 @@ impl Chat for Discord {
         let channel: Id<ChannelMarker> = id(place, "channel")?;
         let reply: Option<Id<MessageMarker>> = reply_to.and_then(|r| r.parse().ok());
         let http = self.http.clone();
+        // Whatever an agent writes, a post never pings @everyone, roles or users; an answer pings
+        // only the person it answers.
+        let mentions = AllowedMentions { replied_user: reply.is_some(), ..Default::default() };
         self.rt.block_on(async move {
-            let mut req = http.create_message(channel).content(text);
+            let mut req = http.create_message(channel).content(text).allowed_mentions(Some(&mentions));
             if let Some(r) = reply {
                 req = req.reply(r);
             }

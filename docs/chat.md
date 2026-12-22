@@ -65,7 +65,8 @@ The hub message goes to `role:<chat.role>` (default `role:dispatcher`) and carri
 - `author`: `discord:<user id> (<name>)`;
 - the text, without the mention of the bot, and prefixed `[#<project>]` when written in a project's channel.
 
-The bot reacts with 📨 once the message is in the hub. The dispatcher sees it in `cb msg inbox`:
+Posts never ping anyone (`@everyone`, roles and user mentions in agents' text stay plain text), except that an
+answer pings the person it answers. The bot reacts with 📨 once a person's message is in the hub. The dispatcher sees it in `cb msg inbox`:
 
 ```
 [14:02] #57 node:vps1 (discord:123456789012345678 (Alex)) -> role:dispatcher [base-12]: can you check the build?
