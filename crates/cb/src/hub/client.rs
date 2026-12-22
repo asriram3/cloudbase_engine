@@ -50,12 +50,17 @@ impl Client {
         Ok(Client::new(url, token))
     }
 
+    /// For callers that must not wait long, such as hooks.
+    pub fn with_timeout(cfg: &Config, timeout: std::time::Duration) -> Result<Client> {
+        Ok(Client::build(crate::agents::local::hub_url(cfg), find_token(cfg)?, timeout))
+    }
+
     pub fn new(url: String, token: String) -> Client {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(std::time::Duration::from_secs(30)))
-            .build()
-            .into();
+        Client::build(url, token, std::time::Duration::from_secs(30))
+    }
+
+    fn build(url: String, token: String, timeout: std::time::Duration) -> Client {
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(timeout)).build().into();
         Client { url, token, agent }
     }
 
@@ -143,11 +148,22 @@ pub fn folder_key(dir: &Path) -> String {
     format!("{name}-{}", &hex::encode(hash)[..8])
 }
 
-/// The current session: `CB_SESSION` (an id), else the file `cb join` wrote.
+/// The current session: `CB_SESSION` (an id), else that of the agent this command runs inside (see
+/// `agents::local`), else the file `cb join` wrote. `CB_SESSION=none` means none: a person acting as
+/// themselves in a folder where an agent joined.
 pub fn current_session(cfg: &Config) -> Option<String> {
     if let Ok(s) = std::env::var(SESSION_ENV) {
+        if s.trim() == "none" {
+            return None;
+        }
         if !s.trim().is_empty() {
             return Some(s.trim().to_string());
+        }
+    }
+    if let Some(r) = crate::agents::local::here(&crate::agents::local::hub_url(cfg)) {
+        // After `cb leave` it has none, whatever an older file in this folder says.
+        if r.session.is_some() || r.left {
+            return r.session;
         }
     }
     load_session(cfg).map(|s| s.session)

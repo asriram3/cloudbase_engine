@@ -1,5 +1,6 @@
 //! `cb`: the Cloudbase engine.
 
+mod agents;
 mod base;
 mod chat;
 mod config;
@@ -157,6 +158,14 @@ enum Command {
     },
     /// Serve the hub's operations to an agent over MCP (stdin/stdout).
     Mcp,
+    /// The agent tree: see, start, write to, read, move and stop agents on every machine. See `cb help agents`.
+    Agent {
+        /// Print as JSON.
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: agents::commands::AgentCmd,
+    },
     /// The wiki: capture, query, show, lint, rename, index, ingest and rules. See `cb help wiki`.
     Wiki {
         #[command(subcommand)]
@@ -309,6 +318,27 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Msg { json, action } => hub_cmd(&cli.base, &cli.sets, |c| hub::commands::msg(c, action, json)),
         Command::Events(a) => hub_cmd(&cli.base, &cli.sets, |c| hub::commands::events(c, a)),
         Command::Task { json, action } => hub_cmd(&cli.base, &cli.sets, |c| hub::commands::task(c, action, json)),
+        Command::Agent { json, action } => {
+            use agents::commands::AgentCmd;
+            match action {
+                AgentCmd::Hook { .. } => {
+                    agents::hook::run(cli.base.as_deref(), &cli.sets);
+                    Ok(ExitCode::SUCCESS)
+                }
+                AgentCmd::Exec { file } => {
+                    agents::spawn::exec(&file)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                AgentCmd::Serve { once } => {
+                    agents::serve::run(cli.base, cli.sets, once)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                action => {
+                    let cfg = config::Config::load_or_defaults(cli.base.as_deref(), &cli.sets)?;
+                    Ok(ok(agents::commands::run(&cfg, action, json)?))
+                }
+            }
+        }
         Command::Mcp => {
             let cfg = config::Config::load_or_defaults(cli.base.as_deref(), &cli.sets)?;
             hub::mcp::run(cfg)?;

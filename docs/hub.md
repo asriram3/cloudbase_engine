@@ -27,25 +27,26 @@ The hub is deterministic code with no AI in it. Only the engine touches the tabl
 
 | Command | Does |
 |---|---|
-| `cb join --role R` / `--instance I` | start a session in a slot (`--runtime`, `--node`, `--new`) |
+| `cb join --role R` / `--instance I` | start a session in a slot (`--runtime`, `--node`, `--new`; `--parent` and `--name` for the agent tree) |
 | `cb leave` | end the session; held work goes back to the queue |
 | `cb heartbeat` | renew the lease; shows waiting messages |
 | `cb whoami` | who the token belongs to, and the current session |
 | `cb roster` / `cb roster add R` | list slots and who holds them; add a slot |
 | `cb work list` / `add` / `show` / `next` / `claim` / `done` / `fail` / `release` / `cancel` | the queue |
 | `cb log <text>` | record an event (`--kind log.decision`, `--work`, `--task`, `--data '{...}'`, `--sensitivity`) |
-| `cb msg send <to> <text>` | to `instance:<id>`, `role:<role>` (any one live instance), `task:<id>`, `chat:<adapter>.<place>`, or a bare name (`--task`, `--reply-to`) |
+| `cb msg send <to> <text>` | to `instance:<id>`, `role:<role>` (any one live instance), `task:<id>`, `chat:<adapter>.<place>`, or a bare name: a slot, a role, an agent's name or a task (`--task`, `--reply-to`) |
 | `cb msg inbox` | read waiting messages for the slot, its role and the work it holds (`--peek` keeps them unread) |
 | `cb msg show <id>` | one message by id, without marking it read |
 | `cb events` | the record (`--kind work.*`, `--work`, `--task`, `--since`); `--follow` keeps printing new events live |
 | `cb task log <task>` | render the task's `log.md` from its events; `--write` puts it in the task folder |
+| `cb agent ...` | the agent tree: see, start, write to, move and stop agents (`cb help agents`) |
 | `cb mcp` | the same operations as MCP tools for agents, on stdin/stdout (or over HTTP: [MCP over HTTP](#mcp-over-http)) |
 | `cb serve` | run the hub |
 | `cb hub ...` | admin straight on the database (below) |
 
 Every client command takes `--json`. `cb work add` and `cb msg send` take `--sensitivity open|personal|private` (default `personal`), and `cb work list --task <id>` lists one task's work.
 
-Events named `session.*`, `work.*`, `roster.*` and `message.*` are written by the hub itself; `cb runner` writes `runner.*`; incoming webhooks write `hook.*` (see `cb help hooks`); `cb log` uses `log` or your own kinds such as `log.decision`.
+Events named `session.*`, `work.*`, `roster.*`, `agent.*` and `message.*` are written by the hub itself; `cb runner` writes `runner.*`; incoming webhooks write `hook.*` (see `cb help hooks`); `cb log` uses `log` or your own kinds such as `log.decision`.
 
 ## Messages
 
@@ -131,7 +132,7 @@ work:
 | `hub.database` | `postgres:///cloudbase?host=/var/run/postgresql` | `cb serve` and `cb hub`; with no user name it signs in as the system user (peer authentication) |
 | `hub.token_file` | `secrets/hub-token` | this machine's token, relative to the base |
 
-`CB_HUB_TOKEN` overrides the token file and `CB_SESSION` names a session without the session file. Clients and `cb serve` also work with no base at all (engine defaults plus `CLOUDBASE_*` variables, e.g. `CLOUDBASE_HUB__URL`), for machines that only reach the hub and for a hub run by a system user that cannot read the base.
+`CB_HUB_TOKEN` overrides the token file and `CB_SESSION` names a session without the session file (`none` for no session at all). Clients and `cb serve` also work with no base at all (engine defaults plus `CLOUDBASE_*` variables, e.g. `CLOUDBASE_HUB__URL`), for machines that only reach the hub and for a hub run by a system user that cannot read the base.
 
 ## Setting up a hub
 
@@ -154,6 +155,7 @@ Run `cb serve` as a service: the engine ships `deploy/systemd/cb-serve.service`,
 - A session can only be used by the user or node that started it (or an admin).
 - A node may only add or take slots on itself.
 - Only the user who queued work, or an admin, may cancel it.
+- An agent controls only the agents below it in the tree; see `cb help agents`, which also says what this does not protect against.
 - Nothing above the caller's clearance is served; see [Clearance](#clearance).
 
 ## Checking
@@ -171,6 +173,7 @@ JSON in and out, `Authorization: Bearer <token>`; errors are `{"error": "..."}` 
 | `GET /v1/roster`, `POST /v1/roster` | `{role, runtime, node, id?}` |
 | `POST /v1/sessions` | `{role? or instance?, runtime?, node?, client?, create?}` |
 | `POST /v1/sessions/{id}/heartbeat`, `DELETE /v1/sessions/{id}` | |
+| `GET /v1/agents`, `POST /v1/agents`, `/v1/agents/...`, `/v1/agent-requests/...`, `/v1/sessions/{id}/deliveries` | the agent tree; see `cb help agents` |
 | `GET /v1/work`, `POST /v1/work` | `?status=open\|all\|queued,...&role=&session=&task=`; `{title, role? or instance?, id?, kind?, project?, task?, priority?, sensitivity?}` |
 | `GET /v1/work/{id}` | |
 | `POST /v1/work/next`, `POST /v1/work/{id}/claim` | `{session}` |

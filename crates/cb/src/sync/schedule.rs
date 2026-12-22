@@ -51,16 +51,16 @@ pub fn unit_dir(kind: Kind) -> Option<PathBuf> {
     }
 }
 
-fn no_scheduler() -> bool {
+pub(crate) fn no_scheduler() -> bool {
     std::env::var(NO_SCHEDULER_ENV).is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
 /// systemd unit files quote with double quotes, and `%` starts a specifier.
-fn sd_quote(p: &Path) -> String {
+pub(crate) fn sd_quote(p: &Path) -> String {
     format!("\"{}\"", p.display().to_string().replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%"))
 }
 
-fn xml(s: &str) -> String {
+pub(crate) fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
@@ -157,12 +157,12 @@ pub enum Line {
     Note(String),
 }
 
-fn exe() -> Result<PathBuf> {
+pub(crate) fn exe() -> Result<PathBuf> {
     let e = std::env::current_exe().context("cannot tell where the cb program is")?;
     Ok(e.canonicalize().unwrap_or(e))
 }
 
-fn run_cmd(program: &str, args: &[&str]) -> std::result::Result<String, String> {
+pub(crate) fn run_cmd(program: &str, args: &[&str]) -> std::result::Result<String, String> {
     let o = Command::new(program).args(args).output().map_err(|e| format!("cannot run {program}: {e}"))?;
     let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
     if o.status.success() {
@@ -173,7 +173,7 @@ fn run_cmd(program: &str, args: &[&str]) -> std::result::Result<String, String> 
     }
 }
 
-fn uid() -> String {
+pub(crate) fn uid() -> String {
     #[cfg(unix)]
     {
         unsafe { libc::getuid() }.to_string()
@@ -184,7 +184,7 @@ fn uid() -> String {
     }
 }
 
-fn user() -> String {
+pub(crate) fn user() -> String {
     std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_else(|_| "$USER".into())
 }
 

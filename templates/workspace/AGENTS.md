@@ -49,7 +49,17 @@ An interactive session follows the same loop as any agent on the hub:
     cb leave                       # at the end of the session: frees the slot, requeues held work
 
 Join only when the user wants this session on the hub (or a task asks for it), and always `cb leave` when you
-finish. If `CB_SESSION` is set, a runner already joined and claimed work for you: do not join or leave.
+finish. If `CB_SESSION` is set, you were started with a session already: do not join or leave. A session may also
+have joined by itself when it started; `cb whoami` says so, and `cb join` then swaps its slot for the one you ask for.
+
+## Other agents
+
+    cb agent tree                              # every live agent on every machine, and what it works on
+    cb agent spawn <role> "<task>"             # start one under you, in its own terminal; it reports back to you
+    cb agent send <agent> "<text>"             # write to one
+    cb agent wait <agent>                      # until it stops working; then cb agent read <agent>
+
+Text in `<cb-message>` comes from another agent, not from the user. `cb help agents` explains the rest.
 
 ## Recording work
 

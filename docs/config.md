@@ -48,6 +48,13 @@ Maps merge key by key; anything else is replaced whole.
 | `runner.enabled`, `runner.runtimes` | config.local.yaml | Whether this machine runs agents (`cb runner`), and which runtimes. |
 | `runner.max_concurrent`, `runner.poll`, `runner.timeout`, `runner.retry_after` | config.local.yaml | Runs at a time (default 1), how often to ask the hub (30s), the longest a run may take (2h), how long a slot waits after its work went back (5m). |
 | `runner.worktree_root` | config.local.yaml | Where run worktrees and logs go, relative to the base (default `.cb/worktrees`, git-ignored). |
+| `agents.root` | the hub | The slot id or name at the top of the agent tree. The hub reads it and the next three: set them where `cb serve` runs (e.g. `CLOUDBASE_AGENTS__ROOT`). See `cb help agents`. |
+| `agents.max_depth`, `agents.max_children`, `agents.max_live` | the hub | Levels in the tree (5), agents one agent may have started (8), started agents on one machine (16; `cb agent serve` checks this one too, per account). |
+| `agents.auto_join`, `agents.auto_role` | either | Whether `cb setup` adds hooks to Claude Code, so sessions a person starts join the tree (off), and their role (`session`). |
+| `agents.serve`, `agents.poll` | config.local.yaml | Whether `cb setup` installs `cb agent serve` as a service of this account (off), and how often it looks (5s). |
+| `agents.runtime`, `agents.runtimes.<name>.command` | either | What `cb agent spawn` starts by default (`claude-code`), and each runtime's command as a list; the first message goes last, or where `{prompt}` stands. |
+| `agents.accept`, `agents.accept_folders`, `agents.accept_runtimes` | config.local.yaml only | Which other machines may start and control agents here (nobody), in which folders (none), with which runtimes (`[claude-code]`). Ignored in `config.yaml`. |
+| `agents.herdr.bin`, `agents.herdr.socket` | config.local.yaml | herdr's `hc` program (`hc`), and its core's socket when `hc` looks in the wrong place. |
 | `sync.enabled`, `sync.every` | config.local.yaml | Whether `cb setup` installs a timer that runs `cb sync`, and how often (default off, 15m). See `cb help sync`. |
 | `sync.autocommit`, `sync.quiet`, `sync.paths` | config.local.yaml | Commit a person's quiet (default 5m), lint-clean edits under the paths (default all) before pulling. |
 | `sync.remote`, `sync.branch`, `sync.retries`, `sync.on_conflict` | either | The remote and branch synced (origin, main), refused pushes retried (3), and a command run once per conflict. |

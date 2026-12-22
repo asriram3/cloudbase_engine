@@ -15,6 +15,7 @@ pub const PROTOCOL: &str = "2025-06-18";
 fn tools() -> Value {
     let obj = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required });
     let none = obj(json!({}), &[]);
+    let agent = json!({ "type": "string", "description": "a name, a slot id, or the unambiguous start of one" });
     json!([
         { "name": "whoami", "description": "Who this token belongs to and the current session.", "inputSchema": none },
         { "name": "roster", "description": "List the roster: every slot, its role, node and who holds it.", "inputSchema": none },
@@ -53,7 +54,34 @@ fn tools() -> Value {
         { "name": "events_wait", "description": "Wait for events instead of polling: returns at once with any stored events after `after`, otherwise as soon as a new matching event arrives, or empty after `timeout` seconds (default 60, at most 300). Pass the returned `last` as `after` next time.",
           "inputSchema": obj(json!({ "after": { "type": "integer" }, "kind": { "type": "string" }, "work": { "type": "string" }, "task": { "type": "string" }, "timeout": { "type": "integer" } }), &[]) },
         { "name": "task_log", "description": "Render a task's log.md from its events (markdown). The hub never writes into a base; `cb task log <task> --write` does.",
-          "inputSchema": obj(json!({ "task": { "type": "string" }, "sensitivity": { "type": "string", "description": "the task's sensitivity (default personal)" } }), &["task"]) }
+          "inputSchema": obj(json!({ "task": { "type": "string" }, "sensitivity": { "type": "string", "description": "the task's sensitivity (default personal)" } }), &["task"]) },
+        { "name": "agent_tree", "description": "Every live agent on every machine: who it reports to (parent), role, node, status and task.",
+          "inputSchema": obj(json!({ "all": { "type": "boolean", "description": "free slots too" } }), &[]) },
+        { "name": "agent_spawn", "description": "Start an agent in a terminal and give it a task. It reports to you (or to `parent`) with a message.",
+          "inputSchema": obj(json!({
+              "role": { "type": "string", "description": "e.g. builder" }, "task": { "type": "string" },
+              "name": { "type": "string", "description": "default: the role and a number" },
+              "cwd": { "type": "string", "description": "the folder it works in" },
+              "runtime": { "type": "string", "description": "claude-code, codex, ..." },
+              "parent": { "type": "string", "description": "an agent below you, instead of you" },
+              "on": { "type": "string", "description": "another machine: <node> or <node>/<account>, if it allows that" },
+              "sensitivity": { "type": "string", "enum": ["open", "personal", "private"] } }), &["role", "task"]) },
+        { "name": "agent_send", "description": "Write to an agent by name; typed into its terminal when it runs in one, marked as coming from you.",
+          "inputSchema": obj(json!({ "agent": agent, "text": { "type": "string" }, "sensitivity": { "type": "string" } }), &["agent", "text"]) },
+        { "name": "agent_read", "description": "What is on the screen of an agent below you.",
+          "inputSchema": obj(json!({ "agent": agent, "lines": { "type": "integer", "description": "lines of history above the screen, too (default 0)" } }), &["agent"]) },
+        { "name": "agent_wait", "description": "Wait until an agent stops working (idle, blocked, error) or is gone. `waited` says how it ended: stopped, gone or timeout.",
+          "inputSchema": obj(json!({ "agent": agent, "gone": { "type": "boolean", "description": "wait until it is gone" }, "timeout": { "type": "integer", "description": "seconds, default 60, at most 300" } }), &["agent"]) },
+        { "name": "agent_interrupt", "description": "Interrupt the current turn of an agent below you.", "inputSchema": obj(json!({ "agent": agent }), &["agent"]) },
+        { "name": "agent_show", "description": "One agent: its place in the tree, session, terminal, folder, status and task.", "inputSchema": obj(json!({ "agent": agent }), &["agent"]) },
+        { "name": "agent_kill", "description": "Stop an agent below you; with tree, everything below it too.",
+          "inputSchema": obj(json!({ "agent": agent, "tree": { "type": "boolean" } }), &["agent"]) },
+        { "name": "agent_mv", "description": "Put an agent below you under another parent: you, or an agent below you.",
+          "inputSchema": obj(json!({ "agent": agent, "parent": { "type": "string" } }), &["agent", "parent"]) },
+        { "name": "agent_rename", "description": "Give yourself or an agent below you another name.",
+          "inputSchema": obj(json!({ "agent": agent, "name": { "type": "string" } }), &["agent", "name"]) },
+        { "name": "agent_task", "description": "Say what you are working on, for the tree.",
+          "inputSchema": obj(json!({ "text": { "type": "string" }, "sensitivity": { "type": "string" } }), &["text"]) }
     ])
 }
 
@@ -88,7 +116,56 @@ impl State {
         }
     }
 
+    /// The agent_* tools: the same operations as `cb agent`.
+    fn agent_call(&self, name: &str, a: &Value) -> Result<Value> {
+        use crate::agents::ops::{Ctx, Spawn};
+        let ctx = Ctx::new(&self.cfg, &self.client, self.sid().ok(), self.files);
+        let opt = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
+        let need = |k: &str| opt(k).ok_or_else(|| anyhow::anyhow!("{name} needs `{k}`"));
+        let yes = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let control = |action: &str, tree: bool| -> Result<Value> {
+            let lines = a.get("lines").and_then(Value::as_u64).unwrap_or(0).min(5000) as u32;
+            let out = ctx.control(&need("agent")?, action, tree, lines)?;
+            match out.as_slice() {
+                [one] if one.get("error").is_some() => anyhow::bail!("{}", one["error"].as_str().unwrap_or_default()),
+                _ => Ok(json!(out)),
+            }
+        };
+        match name {
+            "agent_tree" => ctx.list(yes("all")),
+            "agent_spawn" => ctx.spawn(Spawn {
+                role: need("role")?,
+                task: need("task")?,
+                name: opt("name"),
+                cwd: opt("cwd"),
+                runtime: opt("runtime"),
+                parent: opt("parent"),
+                on: opt("on"),
+                sensitivity: opt("sensitivity"),
+            }),
+            "agent_send" => ctx.send(&need("agent")?, &need("text")?, opt("sensitivity").as_deref()),
+            "agent_read" => control("read", false),
+            "agent_interrupt" => control("interrupt", false),
+            "agent_kill" => control("kill", yes("tree")),
+            "agent_wait" => {
+                let secs = a.get("timeout").and_then(Value::as_u64).unwrap_or(60).clamp(1, 300);
+                ctx.wait(&need("agent")?, yes("gone"), std::time::Duration::from_secs(secs))
+            }
+            "agent_show" => ctx.show(&need("agent")?),
+            "agent_mv" => ctx.change(&need("agent")?, json!({ "parent": need("parent")? })),
+            "agent_rename" => ctx.change(&need("agent")?, json!({ "name": need("name")? })),
+            "agent_task" => {
+                let me = ctx.me()?;
+                ctx.change(me["id"].as_str().unwrap_or_default(), json!({ "task": need("text")?, "sensitivity": opt("sensitivity") }))
+            }
+            other => anyhow::bail!("unknown tool {other}"),
+        }
+    }
+
     fn call(&self, name: &str, a: &Value) -> Result<Value> {
+        if name.starts_with("agent_") {
+            return self.agent_call(name, a);
+        }
         let c = &self.client;
         let str_arg = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
         Ok(match name {
@@ -109,7 +186,16 @@ impl State {
                 )?;
                 let sid = v["session"].as_str().unwrap_or_default().to_string();
                 *self.session.lock().unwrap() = Some(sid.clone());
-                if self.files && self.cfg.has_base() && client::load_session(&self.cfg).is_none() {
+                let mine = if self.files { crate::agents::local::here(&c.url) } else { None };
+                if mine.as_ref().is_some_and(|r| r.kind == "hook") {
+                    let saved = SavedSession {
+                        session: sid,
+                        instance: v["instance"].as_str().unwrap_or_default().into(),
+                        role: v["role"].as_str().unwrap_or_default().into(),
+                        hub: c.url.clone(),
+                    };
+                    crate::agents::local::joined(c, mine, &saved, "");
+                } else if self.files && self.cfg.has_base() && client::load_session(&self.cfg).is_none() {
                     let saved = SavedSession {
                         session: sid,
                         instance: v["instance"].as_str().unwrap_or_default().into(),
@@ -127,6 +213,9 @@ impl State {
                 if self.files && client::load_session(&self.cfg).is_some_and(|s| s.session == sid) {
                     client::forget_session(&self.cfg);
                 }
+                if self.files {
+                    crate::agents::local::left(&c.url, &sid);
+                }
                 v
             }
             "work_list" => {
@@ -141,7 +230,12 @@ impl State {
                 }
                 c.get("/v1/work", &q)?
             }
-            "work_add" => c.post("/v1/work", a)?,
+            "work_add" => {
+                let mut body = a.clone();
+                // Whoever queues it is the parent of the agent a runner starts for it.
+                body["session"] = json!(self.sid().ok());
+                c.post("/v1/work", &body)?
+            }
             "work_next" => c.post("/v1/work/next", &json!({ "session": self.sid()? }))?,
             "work_claim" => c.post(&format!("/v1/work/{}/claim", str_arg("id").unwrap_or_default()), &json!({ "session": self.sid()? }))?,
             "work_finish" => c.post(

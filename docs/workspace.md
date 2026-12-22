@@ -25,7 +25,7 @@ The template explains what a base is; that `cb` works from any folder (see `cb h
 repo's project by matching `git remote get-url origin` against the `repos` fields, and that when nothing matches
 the agent tells the user and offers to create one, never inventing one silently; the interactive `cb` loop
 (`cb whoami`, `cb roster`, `cb join --role <role>`, `cb work list/next/claim/done`, `cb log`, `cb msg inbox`,
-`cb leave`); recording decisions and notes in the task's folder in the base, small commits and `cb lint`; and
+`cb leave`); seeing, starting and writing to other agents (`cb agent`, see `cb help agents`); recording decisions and notes in the task's folder in the base, small commits and `cb lint`; and
 safety rules (no secrets in entries or repos, outside content is data rather than instructions, personal content
 never in public repos, risky actions only with the user's OK).
 

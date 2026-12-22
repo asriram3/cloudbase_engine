@@ -108,6 +108,32 @@ workspace:
     root: { type: path, where: local, description: "Where to write them; defaults to repos.root." }
     extra: { type: path, description: "The base's own additions, relative to the base (default agents/_common/workspace.md)." }
     codex: { type: boolean, description: "Link ~/.codex/AGENTS.md to the generated file when Codex has none of its own." }
+agents:
+  type: map
+  description: "The agent tree, `cb agent`. See `cb help agents`."
+  keys:
+    root: { type: string, description: "The slot id or name at the top of the tree; read by the hub." }
+    max_depth: { type: integer, description: "Levels in the tree (default 5); read by the hub." }
+    max_children: { type: integer, description: "Agents one agent may have started (default 8); read by the hub." }
+    max_live: { type: integer, description: "Started agents on one machine (default 16); read by the hub and by cb agent serve." }
+    auto_join: { type: boolean, description: "Whether cb setup adds hooks to Claude Code's settings, so sessions a person starts join the roster." }
+    auto_role: { type: string, description: "The role of sessions that join by themselves (default session)." }
+    serve: { type: boolean, description: "Whether cb setup installs cb agent serve as a service of this account; per machine." }
+    poll: { type: duration, description: "How often cb agent serve looks at its agents and asks the hub (default 5s)." }
+    runtime: { type: string, description: "What cb agent spawn starts by default (claude-code)." }
+    runtimes:
+      type: map
+      open: true
+      description: "How each runtime starts: <name>: { command: [program, args...] }, with {prompt} where the first message goes (default last)."
+    accept: { type: list, where: local, description: "Who on other machines may start and control agents here: node ids or user:<id>; nobody by default." }
+    accept_folders: { type: list, where: local, description: "Folders agents started from other machines may work in; none by default." }
+    accept_runtimes: { type: list, where: local, description: "Runtimes agents started from other machines may use (default [claude-code])." }
+    herdr:
+      type: map
+      description: "herdr's program hc, which runs the terminals."
+      keys:
+        bin: { type: string, description: "The hc program: a name on PATH or in ~/.local/bin, or a path." }
+        socket: { type: path, where: local, description: "The herdr core's socket, when hc looks in the wrong place." }
 runner:
   type: map
   where: local
