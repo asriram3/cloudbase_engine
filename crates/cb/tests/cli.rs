@@ -334,7 +334,7 @@ fn git_init(dir: &Path) {
 fn help_lists_and_shows_topics() {
     let d = tempfile::tempdir().unwrap();
     let t = text(&cb(d.path(), &["help"]));
-    for topic in ["base", "config", "entries", "init", "setup", "doctor", "workspace"] {
+    for topic in ["base", "config", "entries", "init", "setup", "doctor", "workspace", "sync"] {
         assert!(t.contains(topic), "{topic} missing from: {t}");
     }
     assert!(text(&cb(d.path(), &["help", "config"])).contains("# Settings"));

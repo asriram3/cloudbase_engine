@@ -43,6 +43,9 @@ Maps merge key by key; anything else is replaced whole.
 | `runner.enabled`, `runner.runtimes` | config.local.yaml | Whether this machine runs agents (`cb runner`), and which runtimes. |
 | `runner.max_concurrent`, `runner.poll`, `runner.timeout`, `runner.retry_after` | config.local.yaml | Runs at a time (default 1), how often to ask the hub (30s), the longest a run may take (2h), how long a slot waits after its work went back (5m). |
 | `runner.worktree_root` | config.local.yaml | Where run worktrees and logs go, relative to the base (default `.cb/worktrees`, git-ignored). |
+| `sync.enabled`, `sync.every` | config.local.yaml | Whether `cb setup` installs a timer that runs `cb sync`, and how often (default off, 15m). See `cb help sync`. |
+| `sync.autocommit`, `sync.quiet`, `sync.paths` | config.local.yaml | Commit a person's quiet (default 5m), lint-clean edits under the paths (default all) before pulling. |
+| `sync.remote`, `sync.branch`, `sync.retries`, `sync.on_conflict` | either | The remote and branch synced (origin, main), refused pushes retried (3), and a command run once per conflict. |
 | `runner.claude.bin`, `runner.claude.args` | config.local.yaml | The `claude` program, and options added after `-p "<prompt>"`. See `cb help runner`. |
 
 Secrets never go in settings: they live in `secrets/` and `.env`, which are git-ignored.

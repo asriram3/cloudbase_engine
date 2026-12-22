@@ -16,6 +16,8 @@
   (e.g. `claude`) is found, and the worktree folder is git-ignored (see `cb help runner`);
 - the wiki: its folders, RULES.md, whether `data/wiki/index.md` is up to date, what waits in the inbox, and a
   one-line `cb wiki lint` summary (warnings only; see `cb help wiki`);
+- sync (see `cb help sync`): whether it is enabled, the timer installed, up to date and running, the age of the
+  last successful sync (a warning past three intervals), a failed last run, and a conflict waiting (warnings);
 - `cb lint`: errors and warnings across all entries.
 
 It exits with 1 if anything failed. Run it after `cb setup`, after an upgrade, or whenever something seems off.

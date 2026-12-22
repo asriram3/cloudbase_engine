@@ -19,7 +19,11 @@
    overwrites a file it did not generate. See `cb help workspace`.
 8. **Wiki folders:** creates any missing `data/wiki/entries/`, `sources/inbox/` and `sources/research/`, each with a
    `.gitkeep` (see `cb help wiki`).
-9. **Checks:** runs `cb config check` and `cb lint` and summarises them.
+9. **Sync timer:** with `sync.enabled: true`, installs or updates a timer that runs `cb sync` every
+   `sync.every`: a systemd user service and timer on Linux (note `loginctl enable-linger` on headless servers), a
+   launchd agent on macOS. With it false, removes the timer files it wrote. Never overwrites a file it did not
+   write. See `cb help sync`.
+10. **Checks:** runs `cb config check` and `cb lint` and summarises them.
 
 Later engine versions add: asking for tokens into `secrets/`, registering the node with the hub,
 `cb agents sync`, and the tour.

@@ -188,6 +188,15 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
     let cfg = Config::load(base, sets)?;
     wiki_step(&s, &cfg, opts.dry_run)?;
 
+    println!("\nSyncing the base on a timer (cb help sync)");
+    for line in crate::sync::schedule::setup(&cfg, opts.dry_run)? {
+        match line {
+            crate::sync::schedule::Line::Doing(t) => s.doing(&t),
+            crate::sync::schedule::Line::Kept(t) => s.kept(&t),
+            crate::sync::schedule::Line::Note(t) => s.note(&t),
+        }
+    }
+
     println!("\nChecks");
     let findings = config::check(&cfg);
     let (e, w) = (count(&findings, Level::Error), count(&findings, Level::Warning));

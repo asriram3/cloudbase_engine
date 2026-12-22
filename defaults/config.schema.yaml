@@ -38,6 +38,19 @@ wiki:
     max_words: { type: integer, description: "Entries longer than this are flagged as ones to split (default 400)." }
     duplicate_score: { type: integer, description: "Percentage of shared words from which two names count as likely duplicates (default 70)." }
     draft_areas: { type: list, description: "Areas whose new entries are private drafts waiting for approval (default [health, finance])." }
+sync:
+  type: map
+  description: "`cb sync`, which keeps this clone of the base in step with its remote. See `cb help sync`."
+  keys:
+    enabled: { type: boolean, description: "Whether cb setup installs the timer that runs cb sync; per machine." }
+    every: { type: duration, description: How often the timer runs cb sync. }
+    remote: { type: string, description: "The git remote (default origin)." }
+    branch: { type: string, description: "The branch cb sync syncs (default main)." }
+    autocommit: { type: boolean, description: Commit a person's quiet, lint-clean edits before pulling. }
+    quiet: { type: duration, description: How long no edited file may have changed before auto-commit. }
+    paths: { type: list, description: "What auto-commit covers, relative to the base; empty means everything." }
+    retries: { type: integer, description: How many times a refused push is retried. }
+    on_conflict: { type: string, description: "Command run once per conflict, with the summary as its argument." }
 budgets:
   type: map
   keys:
