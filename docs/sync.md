@@ -2,7 +2,8 @@
 
 The base is one git repo with a clone on every machine: a server, a laptop where a person edits the base as an
 Obsidian vault, a runner user's clone. Agents commit and push when they finish their work, but nothing pulls, and a
-person's edits in an editor are never committed by themselves. `cb sync` closes that gap. Run it by hand (or from cron), and every clone ends up with the same base within one interval of the others.
+person's edits in an editor are never committed by themselves. `cb sync` closes that gap. Run it by hand or on a
+timer (`sync.enabled`), and every clone ends up with the same base within one interval of the others.
 
 ## What one run does
 
@@ -52,10 +53,42 @@ second one finds the lock in `.cb/sync/` and leaves the work to the first.
 The state lives in the base's git-ignored `.cb/sync/` folder: `state.json` (last run, last success, the conflict
 waiting), `lock`, the scratch worktree while a run needs it, and `launchd.log` on macOS.
 
+## Running on a timer
+
+With `sync.enabled: true` (set it in `config.local.yaml`: it is a per-machine choice), `cb setup` installs a timer
+that runs `cb --base <base> sync` every `sync.every` (default 15m), and keeps it up to date when the settings
+change. It is safe to rerun, `--dry-run` shows the plan, and it never overwrites a file it did not write. With
+`sync.enabled: false` it removes the files it wrote.
+
+- **Linux:** a systemd user service and timer, `~/.config/systemd/user/cb-sync.service` and `cb-sync.timer`,
+  enabled and started with `systemctl --user`. A user's timers run only while that user is logged in, unless
+  lingering is on. On a headless server, an admin turns it on once: `loginctl enable-linger <user>`.
+  `cb setup` says when it is off.
+- **Service users** (e.g. a runner user with no login session): use the system-level templates in the engine's
+  `deploy/systemd/` (`cb-sync.service` and `cb-sync.timer`) instead. Edit `User=` and the base path, copy them to
+  `/etc/systemd/system/`, then `systemctl enable --now cb-sync.timer`. `cb doctor` recognises the system timer.
+- **macOS:** a launchd agent, `~/Library/LaunchAgents/cloudbase.sync.plist`, loaded with `launchctl bootstrap`.
+  It runs at login and every interval; its output goes to `.cb/sync/launchd.log`.
+
+The timer runs without a terminal, so pushing and fetching must work without a prompt: an SSH key without a
+passphrase, a key in an agent the timer can reach (on macOS, the login keychain), or a credential helper.
+`cb sync` sets `GIT_TERMINAL_PROMPT=0`, so a missing credential fails the run rather than hanging it.
+
+`CB_SYNC_NO_SCHEDULER=1` makes `cb setup` write the files without calling `systemctl` or `launchctl` (tests and
+packagers use it), and `cb doctor` skip asking whether the timer runs.
+
+## `cb doctor`
+
+Under **Sync**: whether it is enabled; whether the timer is installed and up to date, and running; how long ago the
+last successful sync was (a warning when it is more than three intervals ago, or never); a failed last run; and a
+conflict waiting. All are warnings.
+
 ## Settings
 
 | Key | Where | Default | Meaning |
 |---|---|---|---|
+| `sync.enabled` | config.local.yaml | `false` | Whether `cb setup` installs the timer. |
+| `sync.every` | either | `15m` | How often the timer runs `cb sync`. |
 | `sync.remote` | either | `origin` | The git remote. |
 | `sync.branch` | either | `main` | The branch it syncs; on any other, it does nothing. |
 | `sync.autocommit` | config.local.yaml | `false` | Commit quiet, lint-clean edits before pulling. |
@@ -69,6 +102,8 @@ For example, on a laptop where the base is an Obsidian vault:
 ```yaml
 # config.local.yaml
 sync:
+  enabled: true
+  every: 10m
   autocommit: true
   on_conflict: ~/bin/notify-me
 ```

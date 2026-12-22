@@ -89,6 +89,11 @@ pub fn run(base: &Path, found_by: FoundBy, sets: &[String]) -> bool {
     hub_checks(&mut d, &cfg);
     runner_checks(&mut d, &cfg);
 
+    println!("\nSync (cb help sync)");
+    for (good, msg) in crate::sync::schedule::doctor_lines(&cfg) {
+        d.say(if good { Status::Ok } else { Status::Warn }, &msg);
+    }
+
     println!("\nSecrets");
     if is_git_repo(base) {
         for (p, _) in PRIVATE_PATHS {

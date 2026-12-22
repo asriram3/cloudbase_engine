@@ -150,6 +150,8 @@ fn clean_pull_and_push_between_two_clones() {
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).expect("status --json is JSON");
     assert_eq!(v["state"]["result"], "ok");
     assert_eq!(w.git(&w.a, &["status", "--porcelain"]), "", "sync leaves nothing to commit");
+    let t = text(&w.cb(&w.a, &["doctor"]));
+    assert!(t.contains("not scheduled on this machine") && t.contains("last synced"), "{t}");
 }
 
 #[test]
@@ -270,6 +272,7 @@ fn a_conflict_aborts_keeps_both_sides_and_alerts_once() {
     assert_eq!(fs::read_to_string(&alerts).unwrap().lines().count(), 1);
     let t = text(&w.cb(&w.b, &["sync", "status"]));
     assert!(t.contains("Conflict:    since") && t.contains("notes/shared.md"), "{t}");
+    assert!(text(&w.cb(&w.b, &["doctor"])).contains("a sync conflict is waiting"));
 
     // Resolved by hand: the next sync succeeds and clears it.
     w.git(&w.b, &["reset", "-q", "--hard", "origin/main"]);
@@ -363,4 +366,43 @@ fn a_pull_refreshes_the_workspace_instructions() {
     let o = w.sync(&w.b, &[]);
     assert!(o.status.success() && text(&o).contains("refreshed") && text(&o).contains("AGENTS.md"), "{}", text(&o));
     assert!(read(&dev, "AGENTS.md").contains("| garden | GARDEN | Garden | active |"), "{}", read(&dev, "AGENTS.md"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn setup_installs_updates_and_removes_the_timer() {
+    let w = world();
+    let units = w.home().join(".config/systemd/user");
+    let on = ["setup", "--node", "nodeb", "--set", "sync.enabled=true"];
+    let o = w.cb(&w.b, &[&on[..], &["--dry-run"]].concat());
+    assert!(o.status.success() && text(&o).contains("would write ~/.config/systemd/user/cb-sync.service"), "{}", text(&o));
+    assert!(!units.exists(), "a dry run installs nothing");
+
+    let o = w.cb(&w.b, &on);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("not starting it (CB_SYNC_NO_SCHEDULER is set)"), "{}", text(&o));
+    let service = read(&units, "cb-sync.service");
+    let base = w.b.canonicalize().unwrap();
+    assert!(service.contains(&format!("--base \"{}\" sync", base.display())) && service.contains("Type=oneshot"), "{service}");
+    assert!(read(&units, "cb-sync.timer").contains("OnUnitActiveSec=900s"));
+
+    let o = w.cb(&w.b, &on);
+    assert!(text(&o).contains("= ~/.config/systemd/user/cb-sync.timer is up to date"), "rerun changes nothing: {}", text(&o));
+    let t = text(&w.cb(&w.b, &["doctor", "--set", "sync.enabled=true"]));
+    assert!(t.contains("cb-sync.timer is installed and up to date") && t.contains("never synced"), "{t}");
+
+    let o = w.cb(&w.b, &[&on[..], &["--set", "sync.every=1h"]].concat());
+    assert!(text(&o).contains("+ update ~/.config/systemd/user/cb-sync.timer"), "{}", text(&o));
+    assert!(read(&units, "cb-sync.timer").contains("OnUnitActiveSec=3600s"));
+
+    // Someone's own file is never overwritten.
+    fs::write(units.join("cb-sync.service"), "[Service]\nExecStart=/bin/true\n").unwrap();
+    let o = w.cb(&w.b, &on);
+    assert!(text(&o).contains("was not written by cb setup; left alone"), "{}", text(&o));
+    assert_eq!(read(&units, "cb-sync.service"), "[Service]\nExecStart=/bin/true\n");
+
+    // Turned off: setup removes the files it wrote, and only those.
+    let o = w.cb(&w.b, &["setup"]);
+    assert!(text(&o).contains("remove the sync timer, since sync.enabled is false"), "{}", text(&o));
+    assert!(!units.join("cb-sync.timer").exists() && units.join("cb-sync.service").exists());
 }

@@ -184,6 +184,16 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
     let cfg = Config::load(base, sets)?;
     workspace_step(&s, &cfg, planned_root.as_deref(), opts.dry_run)?;
 
+    println!("\nSyncing the base on a timer (cb help sync)");
+    let cfg = Config::load(base, sets)?;
+    for line in crate::sync::schedule::setup(&cfg, opts.dry_run)? {
+        match line {
+            crate::sync::schedule::Line::Doing(t) => s.doing(&t),
+            crate::sync::schedule::Line::Kept(t) => s.kept(&t),
+            crate::sync::schedule::Line::Note(t) => s.note(&t),
+        }
+    }
+
     println!("\nChecks");
     let cfg = Config::load(base, sets)?;
     let findings = config::check(&cfg);

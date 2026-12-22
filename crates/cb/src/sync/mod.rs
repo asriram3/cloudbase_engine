@@ -6,6 +6,7 @@
 //! reported once, to an alert command and the hub. See `cb help sync`.
 
 pub mod git;
+pub mod schedule;
 
 use crate::config::Config;
 use crate::lint;

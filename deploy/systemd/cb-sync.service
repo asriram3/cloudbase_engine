@@ -1,0 +1,31 @@
+# Cloudbase sync: keeps a service user's clone of the base in step with its git remote. See `cb help sync`.
+# For users without a login session (e.g. the runner user); a person's own machine uses `cb setup` with
+# sync.enabled: true instead, which installs a user timer.
+# Install: edit User=, Group= and the base path below, copy this file and cb-sync.timer to
+# /etc/systemd/system/, put the cb binary at /usr/local/bin/cb, then `systemctl enable --now cb-sync.timer`.
+# The user needs push access to the base's remote without a prompt (e.g. a deploy key). Check with
+# `cb sync --dry-run` and `cb doctor` as the same user.
+[Unit]
+Description=Cloudbase: sync the base with its git remote (cb sync)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=claude
+Group=claude
+ExecStart=/usr/local/bin/cb --base /home/claude/base sync
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Nice=10
+IOSchedulingClass=idle
+
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
