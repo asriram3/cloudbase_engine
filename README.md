@@ -12,7 +12,8 @@ messages in Postgres, with clearance on what each caller may see and live events
 reached through an HTTP API, the `cb` commands and `cb mcp`. `cb task log` writes a task's `log.md` from its events, and
 `cb runner` starts a headless agent (`claude -p`) in a fresh worktree for queued work. `cb setup` points `cb` at the
 base from any folder and writes workspace instructions (`AGENTS.md`, `CLAUDE.md`) in the repos root, so a coding agent
-started in any project repo knows the base and its project (`cb help workspace`). Chat and Hermes adapters come next.
+started in any project repo knows the base and its project (`cb help workspace`). `cb sync` keeps every machine's clone
+of the base in step through git, on a timer if wanted (`cb help sync`). Chat and Hermes adapters come next.
 
 ## Build and run
 
@@ -22,6 +23,7 @@ started in any project repo knows the base and its project (`cb help workspace`)
     cb setup                       # prepare this machine for a base
     cb lint                        # check every entry against its type
     cb doctor                      # check this machine and its base
+    cb sync                        # pull, rebase and push the base (cb help sync)
     cb serve                       # run the hub (see cb help hub)
     cb join --role builder         # take a slot; then cb work next, cb log, cb work done
 

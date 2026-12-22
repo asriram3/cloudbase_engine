@@ -63,6 +63,20 @@ pub fn plan(cfg: &Config, fallback_root: Option<&str>) -> Plan {
     Plan::Write { files: vec![(root_c.join("AGENTS.md"), agents), (root_c.join("CLAUDE.md"), claude)], root: root_c }
 }
 
+/// For `cb sync` after a pull: rewrites the generated files that are out of date with the base. Never writes a
+/// missing file (that is `cb setup`'s choice to make) nor one without the marker. Returns the files rewritten.
+pub fn refresh(cfg: &Config) -> std::io::Result<Vec<PathBuf>> {
+    let Plan::Write { files, .. } = plan(cfg, None) else { return Ok(Vec::new()) };
+    let mut done = Vec::new();
+    for (path, want) in files {
+        if state(&path, &want) == State::Stale {
+            std::fs::write(&path, want)?;
+            done.push(path);
+        }
+    }
+    Ok(done)
+}
+
 fn extra_rel(cfg: &Config) -> String {
     cfg.get_str("workspace.extra").unwrap_or_else(|| DEFAULT_EXTRA.into())
 }

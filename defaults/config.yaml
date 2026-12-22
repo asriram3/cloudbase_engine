@@ -51,6 +51,26 @@ workspace:
   # Link ~/.codex/AGENTS.md to the generated file when Codex is installed and has none of its own.
   codex: true
 
+# `cb sync`: keeps this clone of the base in step with its git remote. See `cb help sync`.
+sync:
+  # Whether `cb setup` installs a timer that runs `cb sync` (per machine: set it in config.local.yaml).
+  enabled: false
+  # How often the timer runs it.
+  every: 15m
+  remote: origin
+  # The branch it syncs; on any other branch, or a detached HEAD, it does nothing.
+  branch: main
+  # Commit uncommitted edits before pulling: for machines where a person edits in an editor.
+  autocommit: false
+  # Auto-commit waits until no edited file has changed for this long.
+  quiet: 5m
+  # What auto-commit covers, relative to the base; empty means everything git does not ignore.
+  paths: []
+  # Pushes refused because the remote moved on are retried this many times, rebasing each time.
+  retries: 3
+  # A command run once per conflict, with a one-line summary as its argument, e.g. a notify script.
+  # on_conflict: notify-send "cb sync"
+
 budgets:
   reserve: 20%
 

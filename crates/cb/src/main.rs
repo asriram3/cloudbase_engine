@@ -12,6 +12,7 @@ mod lint;
 mod report;
 mod runner;
 mod setup;
+mod sync;
 mod types;
 mod util;
 mod workspace;
@@ -80,6 +81,20 @@ enum Command {
     },
     /// Check this machine and its base. Changes nothing.
     Doctor,
+    /// Sync the base with its git remote: auto-commit quiet edits (if on), pull, rebase, push. See `cb help sync`.
+    Sync {
+        #[command(subcommand)]
+        action: Option<SyncCmd>,
+        /// Show what it would do. Fetches the remote, changes nothing else.
+        #[arg(long)]
+        dry_run: bool,
+        /// Same as `cb sync status`.
+        #[arg(long)]
+        status: bool,
+        /// With --status: print as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Read the engine's docs: cb help, or cb help <topic>.
     Help { topic: Option<String> },
 
@@ -144,6 +159,15 @@ enum Command {
         /// Start what can start now, wait for those runs to end, and exit.
         #[arg(long)]
         once: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SyncCmd {
+    /// Branch, ahead/behind, uncommitted files, and the last run. Changes nothing, fetches nothing.
+    Status {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -284,6 +308,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let cfg = config::Config::load_or_defaults(cli.base.as_deref(), &cli.sets)?;
             runner::run(&cfg, once)?;
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Sync { action, dry_run, status, json } => {
+            let (base, _) = base::find(cli.base.as_deref())?;
+            let cfg = config::Config::load(&base, &cli.sets)?;
+            match (action, status) {
+                (Some(SyncCmd::Status { json: j }), _) => {
+                    sync::print_status(&cfg, j || json)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                (None, true) => {
+                    sync::print_status(&cfg, json)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                (None, false) => Ok(ok(sync::run(&cfg, &cli.sets, dry_run)?)),
+            }
         }
         Command::Doctor => {
             let (base, by) = base::find(cli.base.as_deref())?;
