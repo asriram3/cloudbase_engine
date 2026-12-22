@@ -4,115 +4,14 @@
 //! Needs Postgres's server programs (initdb, pg_ctl). They are found through CB_TEST_PG_BIN,
 //! `pg_config --bindir` or /usr/lib/postgresql/<version>/bin; without them the test is skipped.
 
+mod common;
+
+use common::*;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-fn pg_bin() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("CB_TEST_PG_BIN") {
-        return Some(PathBuf::from(p));
-    }
-    let has_initdb = |d: &Path| d.join("initdb").exists();
-    if let Ok(o) = Command::new("pg_config").arg("--bindir").output() {
-        let d = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
-        if has_initdb(&d) {
-            return Some(d);
-        }
-    }
-    let mut found: Vec<PathBuf> =
-        fs::read_dir("/usr/lib/postgresql").ok()?.flatten().map(|e| e.path().join("bin")).filter(|d| has_initdb(d)).collect();
-    found.sort();
-    found.pop()
-}
-
-struct Pg {
-    bin: PathBuf,
-    data: PathBuf,
-    url: String,
-    _dir: tempfile::TempDir,
-}
-
-impl Pg {
-    fn start() -> Option<Pg> {
-        let bin = pg_bin()?;
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        let sock = dir.path().to_path_buf();
-        let run = |cmd: &mut Command| {
-            let o = cmd.output().expect("postgres tool runs");
-            assert!(o.status.success(), "{:?}: {}{}", cmd, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-        };
-        run(Command::new(bin.join("initdb")).args(["-U", "cbtest", "--auth=trust", "-E", "UTF8", "--no-sync", "-D"]).arg(&data));
-        let opts = format!("-k {} -c listen_addresses='' -p 54329 -c fsync=off", sock.display());
-        run(Command::new(bin.join("pg_ctl"))
-            .args(["-w", "-l"])
-            .arg(dir.path().join("log"))
-            .arg("-D")
-            .arg(&data)
-            .args(["-o", &opts, "start"]));
-        run(Command::new(bin.join("createdb")).args(["-h"]).arg(&sock).args(["-p", "54329", "-U", "cbtest", "cloudbase"]));
-        let url = format!("postgres://cbtest@localhost/cloudbase?host={}&port=54329", sock.display());
-        Some(Pg { bin, data, url, _dir: dir })
-    }
-}
-
-impl Drop for Pg {
-    fn drop(&mut self) {
-        let _ = Command::new(self.bin.join("pg_ctl")).arg("-D").arg(&self.data).args(["-m", "immediate", "stop"]).output();
-    }
-}
-
-struct Server(Child);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn text(o: &Output) -> String {
-    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
-}
-
-struct Env {
-    db: String,
-    url: String,
-    /// An empty XDG_CONFIG_HOME, so a pointer file on the test machine never leaks in.
-    cfg_home: PathBuf,
-}
-
-impl Env {
-    fn cmd(&self, dir: &Path, token: &str, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_cb"));
-        c.args(args)
-            .args(["--set", &format!("hub.database={}", self.db), "--set", &format!("hub.url={}", self.url), "--set", "work.lease=3s"])
-            .current_dir(dir)
-            .env_remove("CLOUDBASE_DIR")
-            .env_remove("CB_SESSION")
-            .env("XDG_CONFIG_HOME", &self.cfg_home)
-            .env("CB_HUB_TOKEN", token);
-        c
-    }
-
-    fn ok(&self, dir: &Path, token: &str, args: &[&str]) -> String {
-        let o = self.cmd(dir, token, args).output().unwrap();
-        assert!(o.status.success(), "cb {args:?} failed: {}", text(&o));
-        text(&o)
-    }
-
-    fn fails(&self, dir: &Path, token: &str, args: &[&str]) -> String {
-        let o = self.cmd(dir, token, args).output().unwrap();
-        assert!(!o.status.success(), "cb {args:?} should fail: {}", text(&o));
-        text(&o)
-    }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
 
 #[test]
 fn hub_end_to_end() {
@@ -123,7 +22,7 @@ fn hub_end_to_end() {
     let port = free_port();
     let nowhere = tempfile::tempdir().unwrap();
     let n = nowhere.path();
-    let env = Env { db: pg.url.clone(), url: format!("http://127.0.0.1:{port}"), cfg_home: n.join("xdg") };
+    let env = Env { db: pg.url.clone(), url: format!("http://127.0.0.1:{port}"), cfg_home: n.join("xdg"), sets: Vec::new() };
 
     // Admin, straight on the database. Serving refuses an unmigrated database.
     let o = env.cmd(n, "", &["serve", "--listen", &format!("127.0.0.1:{port}")]).output().unwrap();
@@ -318,14 +217,6 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(o.status.success(), "git {args:?}: {}", text(&o));
 }
 
-fn wait_for(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !f() {
-        assert!(start.elapsed() < Duration::from_secs(secs), "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
 /// Callers outside the base get a session per working folder (its git top-level, or the folder itself).
 fn per_folder_sessions(env: &Env, b: &Path, u: &str) {
     let ws = tempfile::tempdir().unwrap();
@@ -460,6 +351,11 @@ fn runner_runs(env: &Env, u: &str, node: &str) {
     env.ok(r, u, &["work", "add", "Slow again, say sleep", "--role", "scribe", "--id", "run-6"]);
     let mut child = runner(&[]).stderr(Stdio::piped()).spawn().unwrap();
     wait_for("run-6 to be claimed", 15, || status("run-6")["status"] == "claimed" && out.join("run-6.pwd").exists());
+    // While it runs, the tree shows it; whoever queued it was no agent, so it is at the top.
+    let tree: serde_json::Value = serde_json::from_str(&env.ok(r, u, &["agent", "tree", "--json"])).unwrap();
+    let run = tree.as_array().unwrap().iter().find(|x| x["role"] == "scribe").unwrap_or_else(|| panic!("{tree}"));
+    assert_eq!((run["kind"].as_str(), run["task"].as_str()), (Some("runner"), Some("Slow again, say sleep")), "{run}");
+    assert!(run["parent"].is_null() && run["status"] == "working", "{run}");
     std::thread::sleep(Duration::from_millis(500));
     let o = Command::new("kill").args(["-TERM", &child.id().to_string()]).output().unwrap();
     assert!(o.status.success());
@@ -949,6 +845,13 @@ fn mcp_over_http(env: &Env, b: &Path, alex: &str, node: &str, sam: &str) {
     let done = tool(&sid, 6, "work_finish", serde_json::json!({ "id": "mcp-1", "outcome": "done", "result": "fine" }));
     assert_eq!(done["status"], "done");
     let who = tool(&sid, 7, "whoami", serde_json::json!({}));
+    let slot = joined["instance"].as_str().unwrap();
+    let named = tool(&sid, 71, "agent_rename", serde_json::json!({ "agent": slot, "name": "remote-worker" }));
+    assert_eq!(named["name"], "remote-worker", "{named}");
+    tool(&sid, 72, "agent_task", serde_json::json!({ "text": "Sorting" }));
+    let tree = tool(&sid, 73, "agent_tree", serde_json::json!({}));
+    let me = tree.as_array().unwrap().iter().find(|r| r["id"] == slot).unwrap();
+    assert_eq!((me["name"].as_str(), me["task"].as_str()), (Some("remote-worker"), Some("Sorting")), "{me}");
     assert_eq!(who["session"], joined["session"]);
 
     assert_eq!(agent.get(&url).header("Authorization", format!("Bearer {node}")).call().unwrap().status().as_u16(), 405);

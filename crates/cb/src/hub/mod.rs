@@ -5,6 +5,7 @@
 //! `mcp` are the ways people and agents reach a running hub.
 
 pub mod admin;
+pub mod agents;
 pub mod client;
 pub mod commands;
 pub mod hooks;
@@ -57,6 +58,8 @@ pub struct HubSettings {
     pub hooks_base: Option<std::path::PathBuf>,
     pub hook_limits: hooks::Limits,
     pub default_sensitivity: String,
+    /// `agents.root` and the limits of the agent tree.
+    pub agents: agents::AgentSettings,
 }
 
 impl HubSettings {
@@ -77,6 +80,7 @@ impl HubSettings {
                     .map_err(anyhow::Error::msg)?,
             },
             default_sensitivity: cfg.get_str("sensitivity.default").unwrap_or_else(|| store::DEFAULT_SENSITIVITY.into()),
+            agents: agents::AgentSettings::from_config(cfg)?,
         })
     }
 }

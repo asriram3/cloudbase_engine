@@ -323,7 +323,7 @@ fn start_runs(
 fn claim(ctx: &Ctx, slot: &Slot) -> Result<Option<(Value, Work, Duration)>> {
     let c = &ctx.client;
     let client_name = format!("cb {} runner", env!("CARGO_PKG_VERSION"));
-    let session = match c.post("/v1/sessions", &json!({ "instance": slot.id, "client": client_name })) {
+    let session = match c.post("/v1/sessions", &json!({ "instance": slot.id, "client": client_name, "kind": "runner", "status": "working", "os_user": crate::agents::local::os_user() })) {
         Ok(s) => s,
         Err(e) if client::status_of(&e) == Some(409) => return Ok(None),
         Err(e) => return Err(e),
@@ -376,6 +376,8 @@ fn run_one(ctx: &Ctx, rt: &dyn Runtime, slot: &Slot, session: &Value, work: Work
             return end(true);
         }
     };
+    // Where it works, for `cb agent show`; nothing depends on it.
+    let _ = c.post(&format!("/v1/sessions/{sid}/heartbeat"), &json!({ "cwd": wt.path }));
     let log_path = ctx.settings.worktree_root.join(format!("{}-{sid}.log", work.id));
     let body = worktree::work_body(&wt.path, &work, &ctx.exclude, &ctx.not_entries);
     let prompt = worktree::prompt(&work, &slot.id, body.as_ref());

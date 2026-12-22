@@ -6,6 +6,7 @@
 //! - only a session's owner (or an admin) may act through it;
 //! - every change is also recorded as an event.
 
+use super::agents::{AgentSettings, Facts};
 use super::{random_id, valid_id};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -46,7 +47,7 @@ impl From<sqlx::Error> for HubError {
 
 pub type HResult<T> = Result<T, HubError>;
 
-fn bad(m: impl Into<String>) -> HubError {
+pub(crate) fn bad(m: impl Into<String>) -> HubError {
     HubError::BadRequest(m.into())
 }
 
@@ -57,6 +58,9 @@ pub struct Actor {
     pub id: String,
     pub admin: bool,
     pub clearance: String,
+    /// Which token it was; never sent to anyone.
+    #[serde(skip)]
+    pub token: i64,
 }
 
 impl Actor {
@@ -95,7 +99,7 @@ pub fn higher<'a>(a: &'a str, b: &'a str) -> &'a str {
     }
 }
 
-fn check_sensitivity(s: Option<&str>) -> HResult<String> {
+pub(crate) fn check_sensitivity(s: Option<&str>) -> HResult<String> {
     match s {
         None => Ok(DEFAULT_SENSITIVITY.into()),
         Some(s) if LEVELS.contains(&s) => Ok(s.into()),
@@ -118,6 +122,8 @@ pub struct RosterRow {
     pub role: String,
     pub runtime: String,
     pub node: String,
+    pub name: Option<String>,
+    pub parent: Option<String>,
     pub session: Option<String>,
     pub owner: Option<String>,
     pub client: Option<String>,
@@ -138,14 +144,17 @@ pub struct SessionInfo {
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
-struct SessionRow {
-    id: String,
-    instance: String,
-    owner_kind: String,
-    owner: String,
-    ended: Option<DateTime<Utc>>,
-    end_reason: Option<String>,
-    role: String,
+pub(crate) struct SessionRow {
+    pub id: String,
+    pub instance: String,
+    pub owner_kind: String,
+    pub owner: String,
+    pub ended: Option<DateTime<Utc>>,
+    pub end_reason: Option<String>,
+    pub role: String,
+    pub ephemeral: bool,
+    pub kind: String,
+    pub token: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -209,6 +218,11 @@ pub struct StartSession {
     /// Add a slot when none is free (needs role, runtime and node).
     #[serde(default)]
     pub create: bool,
+    /// Put the slot under this agent (a slot id or name) and give it this name.
+    pub parent: Option<String>,
+    pub name: Option<String>,
+    #[serde(flatten)]
+    pub facts: Facts,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -223,6 +237,8 @@ pub struct NewWork {
     pub priority: Option<i32>,
     /// open, personal (default) or private.
     pub sensitivity: Option<String>,
+    /// The session queueing it, so a runner's agent goes under that session's slot in the tree.
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -274,36 +290,38 @@ pub struct NewMessage {
 const WORK_COLS: &str =
     "id, kind, title, role, instance, project, task, priority, status, session, result, created_by, created, updated, sensitivity";
 pub(crate) const EVENT_COLS: &str = "id, at, kind, actor, instance, session, work, task, data, sensitivity";
-const MESSAGE_COLS: &str = "id, at, sender, to_kind, to_id, body, work, sensitivity, task, reply_to, author";
+pub(crate) const MESSAGE_COLS: &str = "id, at, sender, to_kind, to_id, body, work, sensitivity, task, reply_to, author";
 
 #[derive(Clone)]
 pub struct Store {
     pub pool: PgPool,
     pub lease: Duration,
     pub heartbeat: Duration,
+    /// The root slot and the limits of the agent tree.
+    pub agents: AgentSettings,
 }
 
 impl Store {
-    pub fn new(pool: PgPool, lease: Duration, heartbeat: Duration) -> Store {
-        Store { pool, lease, heartbeat }
+    pub fn new(pool: PgPool, lease: Duration, heartbeat: Duration, agents: AgentSettings) -> Store {
+        Store { pool, lease, heartbeat, agents }
     }
 
     // ---- identity ----
 
     pub async fn authenticate(&self, token: &str) -> HResult<Actor> {
         let hash = super::hash_token(token);
-        let row: Option<(String, String)> =
-            sqlx::query_as("update tokens set last_used = now() where hash = $1 and revoked is null returning subject_kind, subject")
+        let row: Option<(i64, String, String)> =
+            sqlx::query_as("update tokens set last_used = now() where hash = $1 and revoked is null returning id, subject_kind, subject")
                 .bind(&hash)
                 .fetch_optional(&self.pool)
                 .await?;
-        let (kind, id) = row.ok_or_else(|| HubError::Unauthorized("unknown or revoked token".into()))?;
+        let (token, kind, id) = row.ok_or_else(|| HubError::Unauthorized("unknown or revoked token".into()))?;
         match kind.as_str() {
             "user" => {
                 let u: Option<(bool, String)> =
                     sqlx::query_as("select admin, clearance from users where id = $1").bind(&id).fetch_optional(&self.pool).await?;
                 let (admin, clearance) = u.ok_or_else(|| HubError::Unauthorized(format!("token's user {id} no longer exists")))?;
-                Ok(Actor { kind, id, admin, clearance })
+                Ok(Actor { kind, id, admin, clearance, token })
             }
             _ => {
                 let n: Option<(String,)> = sqlx::query_as("update nodes set last_seen = now() where id = $1 returning clearance")
@@ -311,7 +329,7 @@ impl Store {
                     .fetch_optional(&self.pool)
                     .await?;
                 let (clearance,) = n.ok_or_else(|| HubError::Unauthorized(format!("token's node {id} no longer exists")))?;
-                Ok(Actor { kind, id, admin: false, clearance })
+                Ok(Actor { kind, id, admin: false, clearance, token })
             }
         }
     }
@@ -333,6 +351,7 @@ impl Store {
             event(&mut tx, "session.lapsed", "hub", Some(inst), Some(sid), None, None, json!({ "requeued": freed }), DEFAULT_SENSITIVITY)
                 .await?;
         }
+        self.sweep_agents(&mut tx).await?;
         tx.commit().await?;
         Ok(lapsed.into_iter().map(|(s, _)| s).collect())
     }
@@ -385,15 +404,16 @@ impl Store {
         Ok(inst)
     }
 
+    /// Every slot, but for those of agents that went away: such a slot waits for its own agent only.
     pub async fn roster(&self, actor: &Actor) -> HResult<Vec<RosterRow>> {
         self.sweep().await?;
         Ok(sqlx::query_as(
-            "select i.id, i.role, i.runtime, i.node, s.id as session, s.owner_kind || ':' || s.owner as owner, s.client,
+            "select i.id, i.role, i.runtime, i.node, i.name, i.parent, s.id as session, s.owner_kind || ':' || s.owner as owner, s.client,
                     s.heartbeat, s.lease_until,
                     (select count(*) from messages m where m.read_at is null and m.to_kind = 'instance' and m.to_id = i.id
                        and m.sensitivity = any($1)) as unread
              from instances i left join sessions s on s.instance = i.id and s.ended is null
-             where i.retired is null order by i.role, i.node, i.id",
+             where i.retired is null and (s.id is not null or not i.ephemeral) order by i.role, i.node, i.id",
         )
         .bind(actor.readable())
         .fetch_all(&self.pool)
@@ -405,6 +425,10 @@ impl Store {
     pub async fn start_session(&self, actor: &Actor, req: StartSession) -> HResult<SessionInfo> {
         self.sweep().await?;
         let mut tx = self.pool.begin().await?;
+        if req.parent.is_some() || req.name.is_some() {
+            // Before any row is locked: everyone who changes the tree takes this first.
+            super::agents::lock(&mut tx).await?;
+        }
         let inst: Option<Instance> = match &req.instance {
             Some(id) => {
                 let i: Instance =
@@ -426,7 +450,7 @@ impl Store {
                 let role = req.role.as_deref().ok_or_else(|| bad("give an instance or a role"))?;
                 sqlx::query_as(
                     "select id, role, runtime, node, created from instances i
-                     where retired is null and role = $1
+                     where retired is null and not ephemeral and role = $1
                        and ($2::text is null or runtime = $2) and ($3::text is null or node = $3)
                        and not exists (select 1 from sessions s where s.instance = i.id and s.ended is null)
                      order by id limit 1 for update skip locked",
@@ -463,32 +487,61 @@ impl Store {
         if actor.kind == "node" && actor.id != inst.node {
             return Err(HubError::Forbidden(format!("node {} may not take slot {} on {}", actor.id, inst.id, inst.node)));
         }
+        if req.parent.is_some() || req.name.is_some() {
+            self.place(&mut tx, &inst.id, req.parent.as_deref(), req.name.as_deref()).await?;
+        }
+        let info = self.open_session(&mut tx, actor, inst, req.client.as_deref(), None, &req.facts).await?;
+        tx.commit().await?;
+        Ok(info)
+    }
+
+    /// Inserts a session on a free slot, with its live facts. The caller checked who may take the slot.
+    pub(crate) async fn open_session(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        actor: &Actor,
+        inst: Instance,
+        client: Option<&str>,
+        key: Option<&str>,
+        facts: &Facts,
+    ) -> HResult<SessionInfo> {
+        facts.check()?;
         let sid = format!("s-{}", random_id(10));
         let lease_until: (DateTime<Utc>,) = sqlx::query_as(
-            "insert into sessions (id, instance, owner_kind, owner, client, lease_until)
-             values ($1, $2, $3, $4, $5, now() + $6::interval) returning lease_until",
+            "insert into sessions (id, instance, owner_kind, owner, client, lease_until, token, key, kind, terminal, os_user, cwd, status,
+                                   task, task_sensitivity)
+             values ($1, $2, $3, $4, $5, now() + $6::interval, $7, $8, coalesce($9, 'joined'), $10, $11, $12, coalesce($13, 'unknown'),
+                     $14, coalesce($15, 'personal')) returning lease_until",
         )
         .bind(&sid)
         .bind(&inst.id)
         .bind(&actor.kind)
         .bind(&actor.id)
-        .bind(&req.client)
+        .bind(client)
         .bind(self.lease)
-        .fetch_one(&mut *tx)
+        .bind(actor.token)
+        .bind(key)
+        .bind(&facts.kind)
+        .bind(&facts.terminal)
+        .bind(&facts.os_user)
+        .bind(&facts.cwd)
+        .bind(&facts.status)
+        .bind(&facts.task)
+        .bind(&facts.task_sensitivity)
+        .fetch_one(&mut **tx)
         .await?;
         event(
-            &mut tx,
+            tx,
             "session.started",
             &actor.label(),
             Some(&inst.id),
             Some(&sid),
             None,
             None,
-            json!({ "client": req.client }),
+            json!({ "client": client }),
             DEFAULT_SENSITIVITY,
         )
         .await?;
-        tx.commit().await?;
         Ok(SessionInfo {
             session: sid,
             instance: inst.id,
@@ -501,18 +554,8 @@ impl Store {
     }
 
     /// Loads a live session the actor may use.
-    async fn session(&self, actor: &Actor, sid: &str) -> HResult<SessionRow> {
-        let s: SessionRow = sqlx::query_as(
-            "select s.id, s.instance, s.owner_kind, s.owner, s.ended, s.end_reason, i.role
-             from sessions s join instances i on i.id = s.instance where s.id = $1",
-        )
-        .bind(sid)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| HubError::NotFound(format!("no session {sid}")))?;
-        if !actor.admin && !(s.owner_kind == actor.kind && s.owner == actor.id) {
-            return Err(HubError::Forbidden(format!("session {sid} belongs to {}:{}", s.owner_kind, s.owner)));
-        }
+    pub(crate) async fn session(&self, actor: &Actor, sid: &str) -> HResult<SessionRow> {
+        let s = self.session_any(actor, sid).await?;
         if s.ended.is_some() {
             return Err(HubError::Gone(format!(
                 "session {sid} ended ({}); join again",
@@ -522,15 +565,50 @@ impl Store {
         Ok(s)
     }
 
-    pub async fn heartbeat(&self, actor: &Actor, sid: &str) -> HResult<Value> {
+    /// Loads a session the actor may use, live or ended.
+    pub(crate) async fn session_any(&self, actor: &Actor, sid: &str) -> HResult<SessionRow> {
+        let s: SessionRow = sqlx::query_as(
+            "select s.id, s.instance, s.owner_kind, s.owner, s.ended, s.end_reason, i.role, i.ephemeral, s.kind, s.token
+             from sessions s join instances i on i.id = s.instance where s.id = $1",
+        )
+        .bind(sid)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| HubError::NotFound(format!("no session {sid}")))?;
+        if !actor.admin && !(s.owner_kind == actor.kind && s.owner == actor.id) {
+            return Err(HubError::Forbidden(format!("session {sid} belongs to {}:{}", s.owner_kind, s.owner)));
+        }
+        Ok(s)
+    }
+
+    /// Renews the lease, and updates the live facts it is given. With `facts.resume`, a session whose
+    /// lease lapsed comes back if nobody took its slot meanwhile.
+    pub async fn heartbeat(&self, actor: &Actor, sid: &str, facts: &Facts) -> HResult<Value> {
+        facts.check()?;
         self.sweep().await?;
+        if facts.resume {
+            self.resume(actor, sid).await?;
+        }
         let s = self.session(actor, sid).await?;
-        let (lease_until,): (DateTime<Utc>,) =
-            sqlx::query_as("update sessions set heartbeat = now(), lease_until = now() + $2::interval where id = $1 and ended is null returning lease_until")
-                .bind(sid)
-                .bind(self.lease)
-                .fetch_one(&self.pool)
-                .await?;
+        let (lease_until,): (DateTime<Utc>,) = sqlx::query_as(
+            "update sessions set heartbeat = now(), lease_until = now() + $2::interval, kind = coalesce($3, kind),
+                        terminal = coalesce($4, terminal), os_user = coalesce($5, os_user), cwd = coalesce($6, cwd),
+                        status_at = case when $7 is null or $7 = status then status_at else now() end, status = coalesce($7, status),
+                        task = coalesce($8, task), task_sensitivity = coalesce($9, task_sensitivity)
+                 where id = $1 and ended is null returning lease_until",
+        )
+        .bind(sid)
+        .bind(self.lease)
+        .bind(&facts.kind)
+        .bind(&facts.terminal)
+        .bind(&facts.os_user)
+        .bind(&facts.cwd)
+        .bind(&facts.status)
+        .bind(&facts.task)
+        .bind(&facts.task_sensitivity)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| HubError::Gone(format!("session {sid} ended; join again")))?;
         let unread = self.unread(actor, &s).await?;
         Ok(json!({ "session": sid, "instance": s.instance, "lease_until": lease_until, "unread": unread }))
     }
@@ -543,6 +621,9 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         let freed = requeue(&mut tx, sid).await?;
+        if s.ephemeral {
+            super::agents::retire(&mut tx, &actor.label(), &s.instance).await?;
+        }
         event(
             &mut tx,
             "session.ended",
@@ -591,12 +672,16 @@ impl Store {
                 return Err(bad(format!("task {t:?} must be a task id such as base-1")));
             }
         }
+        let queued_by = match &req.session {
+            Some(sid) => Some(self.session(actor, sid).await?.instance),
+            None => None,
+        };
         // Anyone may queue work above their own clearance; they just cannot read it back.
         let sensitivity = check_sensitivity(req.sensitivity.as_deref())?;
         let mut tx = self.pool.begin().await?;
         let w: Work = sqlx::query_as(&format!(
-            "insert into work (id, kind, title, role, instance, project, task, priority, created_by, sensitivity)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) on conflict (id) do nothing returning {WORK_COLS}"
+            "insert into work (id, kind, title, role, instance, project, task, priority, created_by, sensitivity, queued_by)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) on conflict (id) do nothing returning {WORK_COLS}"
         ))
         .bind(&id)
         .bind(&kind)
@@ -608,6 +693,7 @@ impl Store {
         .bind(req.priority.unwrap_or(0))
         .bind(actor.label())
         .bind(&sensitivity)
+        .bind(&queued_by)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| match &e {
@@ -686,6 +772,9 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(w) = &w {
+            if s.kind == "runner" {
+                self.place_under_queuer(&mut tx, &s.instance, &w.id).await?;
+            }
             event(
                 &mut tx,
                 "work.claimed",
@@ -802,8 +891,8 @@ impl Store {
         if !kind.split('.').all(valid_id) {
             return Err(bad(format!("event kind {kind:?} must be dotted lowercase words, e.g. log or log.decision")));
         }
-        if matches!(kind.split('.').next(), Some("session" | "work" | "roster" | "message")) {
-            return Err(bad(format!("{kind:?}: session.*, work.*, roster.* and message.* events are recorded by the hub itself")));
+        if matches!(kind.split('.').next(), Some("session" | "work" | "roster" | "message" | "agent")) {
+            return Err(bad(format!("{kind:?}: session.*, work.*, roster.*, message.* and agent.* events are recorded by the hub itself")));
         }
         let (actor_label, instance, mut work) = match &req.session {
             Some(sid) => {
@@ -954,7 +1043,7 @@ impl Store {
     }
 
     /// `instance:x`, `role:x`, `task:x` or `chat:<adapter>.<place>`; a bare name is a slot if one has it,
-    /// else a role in the roster, else a task.
+    /// else a role in the roster, else a live agent's name, else a task.
     async fn resolve_recipient(&self, to: &str) -> HResult<(String, String)> {
         if let Some((k, v)) = to.split_once(':') {
             if !["instance", "role", "task", "chat"].contains(&k) {
@@ -980,16 +1069,21 @@ impl Store {
         if role.is_some() {
             return Ok(("role".into(), to.into()));
         }
+        let named: Option<(String,)> =
+            sqlx::query_as("select id from instances where name = $1 and retired is null").bind(to).fetch_optional(&self.pool).await?;
+        if let Some((id,)) = named {
+            return Ok(("instance".into(), id));
+        }
         Ok(("task".into(), to.into()))
     }
 
-    const INBOX_WHERE: &'static str = "read_at is null and sensitivity = any($4) and (
+    pub(crate) const INBOX_WHERE: &'static str = "read_at is null and sensitivity = any($4) and (
             (to_kind = 'instance' and to_id = $1)
          or (to_kind = 'role' and to_id = $2)
          or (to_kind = 'task' and to_id in (select id from work where session = $3 and status = 'claimed'
                                             union select task from work where session = $3 and status = 'claimed' and task is not null)))";
 
-    async fn unread(&self, actor: &Actor, s: &SessionRow) -> HResult<i64> {
+    pub(crate) async fn unread(&self, actor: &Actor, s: &SessionRow) -> HResult<i64> {
         let (n,): (i64,) = sqlx::query_as(&format!("select count(*) from messages where {}", Self::INBOX_WHERE))
             .bind(&s.instance)
             .bind(&s.role)
@@ -1288,12 +1382,12 @@ fn describe(e: &Event, bodies: &std::collections::HashMap<i64, String>) -> Strin
     }
 }
 
-fn short_runtime(runtime: &str) -> &str {
+pub(crate) fn short_runtime(runtime: &str) -> &str {
     runtime.split('-').next().unwrap_or(runtime)
 }
 
 /// Puts a session's claimed work back in the queue; returns the work ids.
-async fn requeue(tx: &mut Transaction<'_, Postgres>, sid: &str) -> HResult<Vec<String>> {
+pub(crate) async fn requeue(tx: &mut Transaction<'_, Postgres>, sid: &str) -> HResult<Vec<String>> {
     let rows: Vec<(String,)> = sqlx::query_as(
         "update work set status = 'queued', session = null, updated = now() where session = $1 and status = 'claimed' returning id",
     )
@@ -1304,7 +1398,7 @@ async fn requeue(tx: &mut Transaction<'_, Postgres>, sid: &str) -> HResult<Vec<S
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn event(
+pub(crate) async fn event(
     tx: &mut Transaction<'_, Postgres>,
     kind: &str,
     actor: &str,
@@ -1360,7 +1454,7 @@ mod tests {
         assert_eq!(level("bogus"), 2, "an unknown sensitivity counts as private");
         assert_eq!(higher("open", "private"), "private");
         assert_eq!(higher("personal", "open"), "personal");
-        let a = Actor { kind: "user".into(), id: "x".into(), admin: true, clearance: "personal".into() };
+        let a = Actor { kind: "user".into(), id: "x".into(), admin: true, clearance: "personal".into(), token: 1 };
         assert!(a.may_read("personal") && !a.may_read("private"), "admin does not lift clearance");
         assert!(kind_matches(None, "work.done"));
         assert!(kind_matches(Some("work"), "work.done") && kind_matches(Some("work.*"), "work.done"));

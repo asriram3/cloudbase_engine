@@ -35,9 +35,9 @@ impl IntoResponse for HubError {
     }
 }
 
-type R = Result<Json<Value>, HubError>;
+pub(crate) type R = Result<Json<Value>, HubError>;
 
-fn ok<T: serde::Serialize>(v: T) -> R {
+pub(crate) fn ok<T: serde::Serialize>(v: T) -> R {
     serde_json::to_value(v).map(Json).map_err(|e| HubError::Internal(e.into()))
 }
 
@@ -88,6 +88,7 @@ pub fn router(store: Store, feed: super::stream::Feed, mcp: super::mcp_http::Mcp
         .route("/v1/chat/cursors/{adapter}", get(chat_cursor).post(chat_cursor_save))
         .route("/v1/inbox", get(inbox))
         .route("/v1/tasks/{id}/log", get(task_log))
+        .merge(super::agents::router())
         .with_state(store)
         .merge(stream)
         .merge(super::mcp_http::router(mcp))
@@ -95,7 +96,7 @@ pub fn router(store: Store, feed: super::stream::Feed, mcp: super::mcp_http::Mcp
 
 pub async fn run(settings: HubSettings) -> Result<()> {
     let pool = super::connect(&settings.database).await?;
-    let store = Store::new(pool, settings.lease, settings.heartbeat);
+    let store = Store::new(pool, settings.lease, settings.heartbeat, settings.agents.clone());
     let pending = pending_migrations(&store).await?;
     if !pending.is_empty() {
         bail!("the database is missing {} migration(s) ({pending:?}); run `cb hub migrate` first", pending.len());
@@ -225,9 +226,15 @@ async fn session_start(State(s): State<Store>, h: HeaderMap, Json(b): Json<Start
     ok(s.start_session(&a, b).await?)
 }
 
-async fn session_heartbeat(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R {
+/// The body is optional: older clients send none, or `{}`.
+async fn session_heartbeat(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>, body: axum::body::Bytes) -> R {
     let a = auth(&s, &h).await?;
-    ok(s.heartbeat(&a, &id).await?)
+    let facts: super::agents::Facts = if body.is_empty() {
+        Default::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| HubError::BadRequest(format!("the heartbeat's body does not read: {e}")))?
+    };
+    ok(s.heartbeat(&a, &id, &facts).await?)
 }
 
 async fn session_end(State(s): State<Store>, h: HeaderMap, Path(id): Path<String>) -> R {

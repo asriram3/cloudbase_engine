@@ -199,6 +199,15 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
         }
     }
 
+    println!("\nAgents (cb help agents)");
+    for line in crate::agents::service::setup(&cfg, opts.dry_run)? {
+        match line {
+            crate::sync::schedule::Line::Doing(t) => s.doing(&t),
+            crate::sync::schedule::Line::Kept(t) => s.kept(&t),
+            crate::sync::schedule::Line::Note(t) => s.note(&t),
+        }
+    }
+
     println!("\nChecks");
     let findings = config::check(&cfg);
     let (e, w) = (count(&findings, Level::Error), count(&findings, Level::Warning));
@@ -217,7 +226,7 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
         s.note(&format!("{msg}; run `cb lint` for details"))
     }
 
-    println!("\nNot built yet (later engine versions add them here): tokens into secrets/, registering with the hub, `cb agents sync`, the tour.");
+    println!("\nNot built yet (later engine versions add them here): tokens into secrets/, registering with the hub, the tour.");
     println!("Run `cb doctor` any time to check this machine.");
     Ok(())
 }

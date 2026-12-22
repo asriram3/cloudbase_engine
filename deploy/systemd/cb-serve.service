@@ -16,6 +16,11 @@ Environment=CLOUDBASE_HUB__LISTEN=127.0.0.1:7400
 # secrets/hooks/ (ProtectHome= hides /home, so keep it elsewhere, e.g. under /srv).
 #Environment=CLOUDBASE_HUB__HOOKS__LISTEN=127.0.0.1:7401
 #Environment=CLOUDBASE_HUB__HOOKS__BASE=/srv/cloudbase/hooks-base
+# The agent tree (see `cb help agents`): the slot id or name at its top, and its limits.
+#Environment=CLOUDBASE_AGENTS__ROOT=lead
+#Environment=CLOUDBASE_AGENTS__MAX_DEPTH=5
+#Environment=CLOUDBASE_AGENTS__MAX_CHILDREN=8
+#Environment=CLOUDBASE_AGENTS__MAX_LIVE=16
 ExecStart=/usr/local/bin/cb serve
 WorkingDirectory=/
 Restart=on-failure

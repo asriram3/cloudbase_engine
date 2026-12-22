@@ -96,6 +96,8 @@ pub fn run(base: &Path, found_by: FoundBy, sets: &[String]) -> bool {
         d.say(if good { Status::Ok } else { Status::Warn }, &msg);
     }
 
+    agents_checks(&mut d, &cfg);
+
     println!("\nSecrets");
     if is_git_repo(base) {
         for (p, _) in PRIVATE_PATHS {
@@ -148,6 +150,24 @@ pub fn run(base: &Path, found_by: FoundBy, sets: &[String]) -> bool {
         Status::Fail => println!("Something needs fixing: see FAIL above."),
     }
     d.worst != Status::Fail
+}
+
+/// The agent tree on this machine: herdr, the service, the hooks, and whether the hub knows the tree.
+fn agents_checks(d: &mut Doctor, cfg: &Config) {
+    println!("\nAgents (cb help agents)");
+    for (good, msg) in crate::agents::service::doctor_lines(cfg) {
+        d.say(if good { Status::Ok } else { Status::Warn }, &msg);
+    }
+    // Problems with the hub itself are listed above, so only its answer matters here.
+    if let Ok(c) = crate::hub::client::Client::with_timeout(cfg, std::time::Duration::from_secs(5)) {
+        match c.get("/v1/agents", &[]) {
+            Ok(v) => d.say(Status::Ok, &format!("the hub's tree: {} agents (`cb agent tree`)", v.as_array().map(Vec::len).unwrap_or(0))),
+            Err(e) if crate::hub::client::status_of(&e) == Some(404) => {
+                d.say(Status::Warn, "the hub does not know the agent tree yet; update cb there and run `cb hub migrate`")
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// The wiki: its folders, its index, the inbox and `cb wiki lint`, briefly. Warnings only.

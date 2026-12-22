@@ -111,7 +111,9 @@ async fn dispatch(pool: &PgPool, cmd: HubCmd) -> Result<()> {
             let pending: Vec<_> = all.iter().filter(|v| !done.contains(v)).collect();
             println!("migrations: {} applied, {} pending {:?}", done.len(), pending.len(), pending);
             if pending.len() < all.len() {
-                for t in ["users", "nodes", "tokens", "instances", "sessions", "work", "events", "messages"] {
+                for t in
+                    ["users", "nodes", "tokens", "instances", "sessions", "work", "events", "messages", "agent_hosts", "agent_requests"]
+                {
                     let (n,): (i64,) = sqlx::query_as(&format!("select count(*) from {t}")).fetch_one(pool).await?;
                     println!("{t:<10} {n}");
                 }

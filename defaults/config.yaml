@@ -49,6 +49,43 @@ runner:
     # Added after `-p "<prompt>"`. Headless runs cannot ask for permission, so allow what agents need.
     args: [--permission-mode, acceptEdits, --allowedTools, "Bash(cb *) Bash(git *)"]
 
+# The agent tree: `cb agent`. See `cb help agents`.
+agents:
+  # The agent at the top of the tree, by slot id or name; agents without a parent go under it. The hub
+  # reads it, with the three limits below, so set those where `cb serve` runs.
+  # root: lead
+  # Levels in the tree, agents one agent may have started, and started agents on one machine.
+  max_depth: 5
+  max_children: 8
+  max_live: 16
+  # Whether `cb setup` adds hooks to Claude Code's settings, so sessions a person starts join the roster.
+  auto_join: false
+  # The role such sessions get.
+  auto_role: session
+  # Whether `cb setup` installs `cb agent serve` as a service of this account.
+  serve: false
+  # How often the service looks at its agents and asks the hub what waits.
+  poll: 5s
+  # What `cb agent spawn` starts unless told otherwise.
+  runtime: claude-code
+  # How each runtime starts, interactively. The first message goes last, or where {prompt} stands.
+  runtimes:
+    claude-code:
+      command: [claude]
+    codex:
+      command: [codex, --no-daemon]
+  # Who on other machines may start, read, interrupt and stop agents of this account: node ids, or
+  # user:<id>. Nobody by default. These three count only in config.local.yaml.
+  accept: []
+  # Folders such agents may work in, subfolders included, and the runtimes they may use.
+  accept_folders: []
+  accept_runtimes: [claude-code]
+  herdr:
+    # herdr's program: a name on PATH (or in ~/.local/bin), or a path.
+    bin: hc
+    # Its socket, when `hc` looks in the wrong place.
+    # socket: ~/.local/state/herdr-core/default/default.sock
+
 # Workspace instruction files: `cb setup` writes AGENTS.md and CLAUDE.md in the repos root, so coding agents
 # started in any project repo know the base. See `cb help workspace`.
 workspace:

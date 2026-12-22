@@ -23,6 +23,12 @@ pub struct JoinArgs {
     /// Add a slot when none is free.
     #[arg(long)]
     pub new: bool,
+    /// The agent this one reports to, in `cb agent tree`; default: the root.
+    #[arg(long)]
+    pub parent: Option<String>,
+    /// A name for the tree, e.g. lead.
+    #[arg(long)]
+    pub name: Option<String>,
     /// Print the hub's reply as JSON.
     #[arg(long)]
     pub json: bool,
@@ -198,7 +204,9 @@ fn short_time(v: &Value, k: &str) -> String {
 
 /// Renews the lease before acting, so a lapsed session is caught early and waiting mail is noticed.
 fn renew(c: &Client, cfg: &Config, sid: &str) -> Result<()> {
-    match c.post(&format!("/v1/sessions/{sid}/heartbeat"), &json!({})) {
+    // A session this account keeps a record of comes back after a pause longer than its lease.
+    let resume = crate::agents::local::by_session(&c.url, sid).is_some_and(|r| !r.left);
+    match c.post(&format!("/v1/sessions/{sid}/heartbeat"), &json!({ "resume": resume })) {
         Ok(v) => {
             let n = v.get("unread").and_then(Value::as_i64).unwrap_or(0);
             if n > 0 {
@@ -207,7 +215,7 @@ fn renew(c: &Client, cfg: &Config, sid: &str) -> Result<()> {
             Ok(())
         }
         Err(e) => {
-            if client::status_of(&e) == Some(410) {
+            if client::status_of(&e) == Some(410) && client::load_session(cfg).is_some_and(|f| f.session == sid) {
                 client::forget_session(cfg);
             }
             Err(e)
@@ -217,7 +225,10 @@ fn renew(c: &Client, cfg: &Config, sid: &str) -> Result<()> {
 
 pub fn join(cfg: &Config, a: JoinArgs) -> Result<()> {
     let c = Client::from_config(cfg)?;
-    if let Some(old) = client::load_session(cfg) {
+    // A session that joined by itself takes the slot asked for instead of its own.
+    let mine = crate::agents::local::here(&c.url);
+    let auto = mine.as_ref().is_some_and(|r| r.kind == "hook");
+    if let Some(old) = client::load_session(cfg).filter(|_| !auto) {
         bail!(
             "this folder already has session {} on {} (saved in {}); `cb leave` first",
             old.session,
@@ -229,6 +240,7 @@ pub fn join(cfg: &Config, a: JoinArgs) -> Result<()> {
     let body = json!({
         "instance": a.instance, "role": a.role, "runtime": a.runtime, "node": node,
         "client": format!("cb {} join", env!("CARGO_PKG_VERSION")), "create": a.new,
+        "parent": a.parent, "name": a.name,
     });
     let v = c.post("/v1/sessions", &body)?;
     let saved = SavedSession {
@@ -237,6 +249,17 @@ pub fn join(cfg: &Config, a: JoinArgs) -> Result<()> {
         role: s(&v, "role").into(),
         hub: c.url.clone(),
     };
+    let replaced = crate::agents::local::joined(&c, mine, &saved, a.name.as_deref().unwrap_or_default());
+    if auto {
+        if a.json {
+            return print_json(&v);
+        }
+        println!("Joined as {} (session {}).", saved.instance, saved.session);
+        if let Some(old) = replaced {
+            println!("It replaces {old}, which this session had joined as by itself. `cb leave` ends it.");
+        }
+        return Ok(());
+    }
     let path = client::save_session(cfg, &saved);
     if a.json {
         return print_json(&v);
@@ -259,7 +282,10 @@ pub fn leave(cfg: &Config) -> Result<()> {
     let c = Client::from_config(cfg)?;
     let sid = client::need_session(cfg)?;
     let r = c.delete(&format!("/v1/sessions/{sid}"));
-    client::forget_session(cfg);
+    if client::load_session(cfg).is_some_and(|f| f.session == sid) {
+        client::forget_session(cfg);
+    }
+    crate::agents::local::left(&c.url, &sid);
     let v = match r {
         Ok(v) => v,
         Err(e) if client::status_of(&e) == Some(410) => {
@@ -283,7 +309,7 @@ pub fn heartbeat(cfg: &Config) -> Result<()> {
     let v = match c.post(&format!("/v1/sessions/{sid}/heartbeat"), &json!({})) {
         Ok(v) => v,
         Err(e) => {
-            if client::status_of(&e) == Some(410) {
+            if client::status_of(&e) == Some(410) && client::load_session(cfg).is_some_and(|f| f.session == sid) {
                 client::forget_session(cfg);
             }
             return Err(e);
@@ -301,13 +327,16 @@ pub fn heartbeat(cfg: &Config) -> Result<()> {
 pub fn whoami(cfg: &Config, json_out: bool) -> Result<()> {
     let c = Client::from_config(cfg)?;
     let v = c.get("/v1/whoami", &[])?;
-    let session = client::load_session(cfg);
+    let here = crate::agents::local::here(&c.url)
+        .and_then(|r| Some(SavedSession { session: r.session?, instance: r.instance, role: r.role, hub: r.hub }));
+    let session = here.or_else(|| client::load_session(cfg));
     if json_out {
         return print_json(&json!({ "actor": v, "session": session }));
     }
     let admin = if v.get("admin").and_then(Value::as_bool) == Some(true) { ", admin" } else { "" };
     println!("{}:{} (clearance {}{admin}) at {}", s(&v, "kind"), s(&v, "id"), s(&v, "clearance"), c.url);
     match (session, std::env::var(super::SESSION_ENV).ok()) {
+        (_, Some(id)) if id.trim() == "none" => println!("no session ({}=none)", super::SESSION_ENV),
         (_, Some(id)) if !id.is_empty() => println!("session {id} (from {})", super::SESSION_ENV),
         (Some(ss), _) => println!("session {} as {}", ss.session, ss.instance),
         _ => println!("no session; `cb join --role <role>` starts one"),
@@ -415,11 +444,15 @@ pub fn work(cfg: &Config, cmd: WorkCmd, json_out: bool) -> Result<()> {
             }
             return Ok(());
         }
-        WorkCmd::Add { title, role, instance, id, kind, project, task, priority, sensitivity } => c.post(
-            "/v1/work",
-            &json!({ "title": title, "role": role, "instance": instance, "id": id, "kind": kind, "project": project, "task": task,
-                     "priority": priority, "sensitivity": sensitivity }),
-        )?,
+        WorkCmd::Add { title, role, instance, id, kind, project, task, priority, sensitivity } => {
+            // Whoever queues it is the parent of the agent a runner starts for it.
+            let session = client::current_session(cfg).filter(|sid| renew(&c, cfg, sid).is_ok());
+            c.post(
+                "/v1/work",
+                &json!({ "title": title, "role": role, "instance": instance, "id": id, "kind": kind, "project": project, "task": task,
+                         "priority": priority, "sensitivity": sensitivity, "session": session }),
+            )?
+        }
         WorkCmd::Show { id } => c.get(&format!("/v1/work/{id}"), &[])?,
         WorkCmd::Next => {
             let sid = client::need_session(cfg)?;

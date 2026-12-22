@@ -27,7 +27,10 @@
    `sync.every`: a systemd user service and timer on Linux (note `loginctl enable-linger` on headless servers), a
    launchd agent on macOS. With it false, removes the timer files it wrote. Never overwrites a file it did not
    write. See `cb help sync`.
-10. **Checks:** runs `cb config check` and `cb lint` and summarises them.
+10. **Agents:** with `agents.auto_join: true`, adds cb's hooks to Claude Code's `settings.json`, so sessions you start
+   join the agent tree; with it false, removes them. Nothing else in that file changes, and no backup is made. With
+   `agents.serve: true`, installs and starts `cb agent serve` as a service of this account (a systemd user service,
+   or a launchd agent); with it false, stops and removes it. See `cb help agents`.
+11. **Checks:** runs `cb config check` and `cb lint` and summarises them.
 
-Later engine versions add: asking for tokens into `secrets/`, registering the node with the hub,
-`cb agents sync`, and the tour.
+Later engine versions add: asking for tokens into `secrets/`, registering the node with the hub, and the tour.

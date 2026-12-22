@@ -26,6 +26,9 @@ the session the runner started: `CB_SESSION`, `CB_HUB_TOKEN`, `CB_WORK` (the wor
 (the worktree), `CLOUDBASE_HUB__URL` and `CLOUDBASE_NODE`. A worktree has no `config.local.yaml` or
 `secrets/`, which are git-ignored, so the runner passes these along instead.
 
+A run shows in `cb agent tree` (see `cb help agents`) under the agent that queued its work, or under the root when a
+person did. `cb agent kill` on it stops the run and fails its work.
+
 Its output goes to `<runner.worktree_root>/<work>-<session>.log`. The runner records `runner.started` and
 `runner.finished` events on the work (exit code, seconds taken, outcome).
 

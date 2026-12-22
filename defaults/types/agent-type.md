@@ -8,6 +8,7 @@ sensitivity: open
 recommended: [clearance]
 fields:
   clearance: { values: [open, personal, private] }
+  runtime: { description: "What cb agent spawn starts for this role, e.g. claude-code; default agents.runtime." }
 ---
 
 A role, such as manager or researcher. Its folder `agents/<type>/` holds `AGENT.md`, `skills/` and
