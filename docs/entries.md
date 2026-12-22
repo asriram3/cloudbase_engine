@@ -42,7 +42,7 @@ Formats: `string`, `id`, `date`, `number`, `boolean`, `list`, `map`, `geo` (`{ l
 `links`. A type may also set `default_sensitivity` for its new entries (people are `private`).
 
 The engine ships default types (`entry`, `type`, `relation`, `doc`, `note`, `index`, `project`, `task`, `ticket`,
-`adr`, `decisions`, `log`, `node`, `runtime`, `account`, `agent-type`, `skill`, `profile`), and the wiki's two
+`adr`, `decisions`, `log`, `node`, `runtime`, `account`, `agent-type`, `skill`, `profile`, `hook`), and the wiki's two
 families: entities (`entity`: `person`, `group`, `place`, `event`, `thing`, `work`, `idea`, `practice`) and
 statements (`statement`: `fact`, `preference`, `rule`, `learning`, `memory`, `quote`); see `cb help wiki`.
 A base adds its own in `data/types/<id>.md`. A base type with the same id replaces the engine's whole definition.

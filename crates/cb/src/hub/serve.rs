@@ -1,6 +1,8 @@
 //! `cb serve`: the hub's HTTP API. JSON in and out, a bearer token on every call but /v1/health.
 
-use super::store::{Actor, EventFilter, HubError, NewEvent, NewMessage, NewWork, StartSession, Store, WorkFilter};
+use super::store::{
+    Actor, ChatPlace, ChatPlaceQuery, EventFilter, HubError, NewEvent, NewMessage, NewWork, StartSession, Store, WorkFilter,
+};
 use super::HubSettings;
 use anyhow::{bail, Context, Result};
 use axum::extract::{Path, Query, State};
@@ -64,7 +66,7 @@ pub async fn pending_migrations(store: &Store) -> Result<Vec<i64>> {
     Ok(super::MIGRATOR.iter().map(|m| m.version).filter(|v| !applied.contains(v)).collect())
 }
 
-pub fn router(store: Store, feed: super::stream::Feed) -> Router {
+pub fn router(store: Store, feed: super::stream::Feed, mcp: super::mcp_http::McpHttp) -> Router {
     let stream = Router::new().route("/v1/events/stream", get(super::stream::handler)).with_state(feed);
     Router::new()
         .route("/v1/health", get(health))
@@ -81,10 +83,14 @@ pub fn router(store: Store, feed: super::stream::Feed) -> Router {
         .route("/v1/work/{id}/cancel", post(work_cancel))
         .route("/v1/events", get(events_list).post(events_add))
         .route("/v1/messages", post(message_send))
+        .route("/v1/messages/{id}", get(message_get))
+        .route("/v1/chat/places", get(chat_places).post(chat_place_save))
+        .route("/v1/chat/cursors/{adapter}", get(chat_cursor).post(chat_cursor_save))
         .route("/v1/inbox", get(inbox))
         .route("/v1/tasks/{id}/log", get(task_log))
         .with_state(store)
         .merge(stream)
+        .merge(super::mcp_http::router(mcp))
 }
 
 pub async fn run(settings: HubSettings) -> Result<()> {
@@ -97,6 +103,22 @@ pub async fn run(settings: HubSettings) -> Result<()> {
     let listener =
         tokio::net::TcpListener::bind(&settings.listen).await.with_context(|| format!("cannot listen on {}", settings.listen))?;
     eprintln!("cb serve {}: listening on {}, lease {}s", env!("CARGO_PKG_VERSION"), listener.local_addr()?, settings.lease.num_seconds());
+
+    let hooks = match &settings.hooks_listen {
+        None => None,
+        Some(addr) => {
+            let base = settings.hooks_base.clone().with_context(|| {
+                "hub.hooks.listen is set, but there is no base to read hooks from: set hub.hooks.base to a copy of the base this user can read"
+            })?;
+            let l = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("cannot listen for hooks on {addr}"))?;
+            let n = super::hooks::list(&base, &settings.hook_limits, &settings.default_sensitivity)
+                .iter()
+                .filter(|(_, h)| h.as_ref().is_ok_and(|h| h.enabled))
+                .count();
+            eprintln!("cb serve: hooks on {} (POST /hooks/<name>), {n} enabled in {}", l.local_addr()?, base.display());
+            Some((l, base))
+        }
+    };
 
     let sweeper = store.clone();
     tokio::spawn(async move {
@@ -113,13 +135,43 @@ pub async fn run(settings: HubSettings) -> Result<()> {
 
     // Open event streams never end on their own, so shutdown tells them to.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let feed = super::stream::Feed::start(store.clone(), stop_rx);
-    axum::serve(listener, router(store, feed))
+    let feed = super::stream::Feed::start(store.clone(), stop_rx.clone());
+    let hooks_task = hooks.map(|(l, base)| {
+        let state = super::hooks::HooksState {
+            store: store.clone(),
+            base,
+            limits: settings.hook_limits.clone(),
+            default_sensitivity: settings.default_sensitivity.clone(),
+            limiter: Default::default(),
+        };
+        let mut stop = stop_rx.clone();
+        tokio::spawn(async move {
+            let r = axum::serve(l, super::hooks::router(state))
+                .with_graceful_shutdown(async move {
+                    let _ = stop.wait_for(|s| *s).await;
+                })
+                .await;
+            if let Err(e) = r {
+                eprintln!("cb serve: the hooks listener failed: {e}");
+            }
+        })
+    });
+    // The MCP tools reach the hub's own API on its listen address (loopback when it binds every address).
+    let mut own = listener.local_addr()?;
+    if own.ip().is_unspecified() {
+        own.set_ip(if own.is_ipv4() { std::net::Ipv4Addr::LOCALHOST.into() } else { std::net::Ipv6Addr::LOCALHOST.into() });
+    }
+    let mcp = super::mcp_http::McpHttp::new(store.clone(), format!("http://{own}"))?;
+    mcp.keep_alive(std::time::Duration::from_secs(settings.heartbeat.num_seconds().max(5) as u64));
+    axum::serve(listener, router(store, feed, mcp))
         .with_graceful_shutdown(async move {
             shutdown().await;
             let _ = stop_tx.send(true);
         })
         .await?;
+    if let Some(t) = hooks_task {
+        let _ = t.await;
+    }
     eprintln!("cb serve: stopped");
     Ok(())
 }
@@ -243,6 +295,36 @@ async fn events_add(State(s): State<Store>, h: HeaderMap, Json(b): Json<NewEvent
 async fn message_send(State(s): State<Store>, h: HeaderMap, Json(b): Json<NewMessage>) -> R {
     let a = auth(&s, &h).await?;
     ok(s.send(&a, b).await?)
+}
+
+async fn message_get(State(s): State<Store>, h: HeaderMap, Path(id): Path<i64>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.get_message(&a, id).await?)
+}
+
+async fn chat_places(State(s): State<Store>, h: HeaderMap, Query(q): Query<ChatPlaceQuery>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.chat_places(&a, q).await?)
+}
+
+async fn chat_place_save(State(s): State<Store>, h: HeaderMap, Json(b): Json<ChatPlace>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.save_chat_place(&a, b).await?)
+}
+
+async fn chat_cursor(State(s): State<Store>, h: HeaderMap, Path(adapter): Path<String>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(json!({ "adapter": adapter, "last_event": s.chat_cursor(&a, &adapter).await? }))
+}
+
+#[derive(Deserialize)]
+struct CursorBody {
+    last_event: i64,
+}
+
+async fn chat_cursor_save(State(s): State<Store>, h: HeaderMap, Path(adapter): Path<String>, Json(b): Json<CursorBody>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(json!({ "adapter": adapter, "last_event": s.save_chat_cursor(&a, &adapter, b.last_event).await? }))
 }
 
 #[derive(Deserialize)]

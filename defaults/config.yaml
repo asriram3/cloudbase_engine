@@ -15,6 +15,15 @@ hub:
   database: postgres:///cloudbase?host=/var/run/postgresql
   # This machine's hub token, relative to the base. CB_HUB_TOKEN overrides it.
   token_file: secrets/hub-token
+  # Incoming webhooks: a second listener for POST /hooks/<name> only, the one part of the hub
+  # exposed publicly (through a reverse proxy). Off until hub.hooks.listen is set. See `cb help hooks`.
+  hooks:
+    # listen: 127.0.0.1:7401
+    # Hook entries (workflows/hooks/) and secrets (secrets/hooks/) are read from this base;
+    # unset means the base cb serve runs in.
+    # base: /srv/cloudbase/base
+    max_body: 1m
+    rate: 60/m
 
 work:
   lease: 10m
@@ -78,6 +87,22 @@ sync:
   retries: 3
   # A command run once per conflict, with a one-line summary as its argument, e.g. a notify script.
   # on_conflict: notify-send "cb sync"
+# `cb chat`: the chat adapter, off until chat.adapter is set (discord). See `cb help chat`.
+chat:
+  # server: "<Discord server id>"
+  token_file: secrets/discord-bot-token
+  # People's messages go to this role, as hub messages.
+  role: dispatcher
+  # Chat user ids whose messages are relayed. Nobody's, until you add yours.
+  allow: []
+  # Posted besides hub messages to tasks and to chat places.
+  events: [work.done, work.failed, base.sync_conflict, hook.*]
+  # The highest sensitivity posted in full (open or personal); above it only a pointer.
+  post_up_to: personal
+  # The sensitivity of messages relayed from the chat.
+  sensitivity: personal
+  # The channel for posts that belong to no project.
+  home: hub
 
 budgets:
   reserve: 20%

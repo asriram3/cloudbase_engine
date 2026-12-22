@@ -1,5 +1,7 @@
 //! `cb mcp`: an MCP server on stdin/stdout for agents. Each tool forwards to the hub's HTTP API.
 //! While it holds a session it renews the lease in the background, so an idle agent keeps its slot.
+//! The same tools are served over HTTP by the hub itself (`POST /mcp`, see `mcp_http`), through
+//! [`handle`].
 
 use super::client::{self, Client, SavedSession};
 use crate::config::Config;
@@ -8,7 +10,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 
-const PROTOCOL: &str = "2025-06-18";
+pub const PROTOCOL: &str = "2025-06-18";
 
 fn tools() -> Value {
     let obj = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required });
@@ -38,9 +40,13 @@ fn tools() -> Value {
           "inputSchema": obj(json!({ "id": { "type": "string" }, "outcome": { "type": "string", "enum": ["done", "failed", "release"] }, "result": { "type": "string" } }), &["id", "outcome"]) },
         { "name": "log", "description": "Record what happened as an event (defaults to the work this session holds).",
           "inputSchema": obj(json!({ "text": { "type": "string" }, "kind": { "type": "string", "description": "log (default) or e.g. log.decision" }, "work": { "type": "string" }, "task": { "type": "string" }, "data": { "type": "object" } }), &["text"]) },
-        { "name": "msg_send", "description": "Message a slot (instance:<id>), any live instance of a role (role:<role>) or a task (task:<id>).",
-          "inputSchema": obj(json!({ "to": { "type": "string" }, "body": { "type": "string" }, "work": { "type": "string" } }), &["to", "body"]) },
-        { "name": "inbox", "description": "Read waiting messages for this session's slot, role and held work.",
+        { "name": "msg_send", "description": "Message a slot (instance:<id>), any live instance of a role (role:<role>), a task (task:<id>, posted to its chat thread too) or a chat place (chat:<adapter>.<place>). To answer a message that has reply_to, send to its reply_to.",
+          "inputSchema": obj(json!({ "to": { "type": "string" }, "body": { "type": "string" }, "work": { "type": "string" },
+                                     "task": { "type": "string", "description": "The task the message is about." },
+                                     "reply_to": { "type": "string", "description": "Where answers should go." } }), &["to", "body"]) },
+        { "name": "msg_get", "description": "One message by id (e.g. from a message.sent event), without marking it read.",
+          "inputSchema": obj(json!({ "id": { "type": "integer" } }), &["id"]) },
+        { "name": "inbox", "description": "Read waiting messages for this session's slot, role and held work. A message from a person in chat has author and reply_to: answer by sending to its reply_to.",
           "inputSchema": obj(json!({ "peek": { "type": "boolean", "description": "look without marking read" } }), &[]) },
         { "name": "events", "description": "Recent events. kind: e.g. log or work.* for a family.",
           "inputSchema": obj(json!({ "kind": { "type": "string" }, "work": { "type": "string" }, "task": { "type": "string" }, "since": { "type": "integer" }, "limit": { "type": "integer" } }), &[]) },
@@ -51,10 +57,16 @@ fn tools() -> Value {
     ])
 }
 
-struct State {
-    cfg: Config,
-    client: Client,
-    session: Arc<Mutex<Option<String>>>,
+pub struct State {
+    pub cfg: Config,
+    pub client: Client,
+    /// The hub session this server started (join), if any.
+    pub session: Arc<Mutex<Option<String>>>,
+    /// Whether to use the folder's saved session (`cb join`'s file, CB_SESSION) and save one on join:
+    /// true for `cb mcp` on a machine; false for the hub's own HTTP endpoint.
+    pub files: bool,
+    /// The node `join` uses when none is given.
+    pub default_node: Option<String>,
 }
 
 impl State {
@@ -62,7 +74,18 @@ impl State {
         if let Some(s) = self.session.lock().unwrap().clone() {
             return Ok(s);
         }
+        if !self.files {
+            anyhow::bail!("no session: call join first");
+        }
         client::need_session(&self.cfg)
+    }
+
+    fn saved(&self) -> Option<String> {
+        if self.files {
+            client::current_session(&self.cfg)
+        } else {
+            None
+        }
     }
 
     fn call(&self, name: &str, a: &Value) -> Result<Value> {
@@ -70,11 +93,11 @@ impl State {
         let str_arg = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
         Ok(match name {
             "whoami" => {
-                json!({ "actor": c.get("/v1/whoami", &[])?, "session": self.session.lock().unwrap().clone().or_else(|| client::current_session(&self.cfg)) })
+                json!({ "actor": c.get("/v1/whoami", &[])?, "session": self.session.lock().unwrap().clone().or_else(|| self.saved()) })
             }
             "roster" => c.get("/v1/roster", &[])?,
             "join" => {
-                let node = str_arg("node").or_else(|| self.cfg.get_str("node"));
+                let node = str_arg("node").or_else(|| self.default_node.clone());
                 let v = c.post(
                     "/v1/sessions",
                     &json!({
@@ -86,7 +109,7 @@ impl State {
                 )?;
                 let sid = v["session"].as_str().unwrap_or_default().to_string();
                 *self.session.lock().unwrap() = Some(sid.clone());
-                if self.cfg.has_base() && client::load_session(&self.cfg).is_none() {
+                if self.files && self.cfg.has_base() && client::load_session(&self.cfg).is_none() {
                     let saved = SavedSession {
                         session: sid,
                         instance: v["instance"].as_str().unwrap_or_default().into(),
@@ -101,7 +124,7 @@ impl State {
                 let sid = self.sid()?;
                 let v = c.delete(&format!("/v1/sessions/{sid}"))?;
                 *self.session.lock().unwrap() = None;
-                if client::load_session(&self.cfg).is_some_and(|s| s.session == sid) {
+                if self.files && client::load_session(&self.cfg).is_some_and(|s| s.session == sid) {
                     client::forget_session(&self.cfg);
                 }
                 v
@@ -132,8 +155,10 @@ impl State {
             )?,
             "msg_send" => c.post(
                 "/v1/messages",
-                &json!({ "to": str_arg("to"), "body": str_arg("body"), "work": str_arg("work"), "session": self.sid().ok() }),
+                &json!({ "to": str_arg("to"), "body": str_arg("body"), "work": str_arg("work"), "task": str_arg("task"),
+                         "reply_to": str_arg("reply_to"), "session": self.sid().ok() }),
             )?,
+            "msg_get" => c.get(&format!("/v1/messages/{}", a.get("id").and_then(Value::as_i64).unwrap_or(0)), &[])?,
             "inbox" => {
                 let mut q = vec![("session", self.sid()?)];
                 if a.get("peek").and_then(Value::as_bool) == Some(true) {
@@ -224,14 +249,48 @@ fn wait_events(c: &Client, after: Option<i64>, filter: &client::StreamFilter, ti
     Ok(json!({ "events": got, "last": last, "timed_out": got.is_empty() }))
 }
 
-fn reply(out: &mut impl Write, id: &Value, result: Value) -> Result<()> {
-    writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": id, "result": result }))?;
-    out.flush()?;
-    Ok(())
+fn ok_reply(id: &Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
-fn reply_error(out: &mut impl Write, id: &Value, code: i64, message: &str) -> Result<()> {
-    writeln!(out, "{}", json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }))?;
+pub fn error_reply(id: &Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// Answers one JSON-RPC message; None for a notification, which gets no answer.
+pub fn handle(state: &State, msg: &Value) -> Option<Value> {
+    let id = msg.get("id").cloned()?; // a notification, e.g. notifications/initialized
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    Some(match method {
+        "initialize" => {
+            let asked = msg.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL).to_string();
+            ok_reply(
+                &id,
+                json!({
+                    "protocolVersion": asked,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "cloudbase", "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": "Cloudbase hub: join a slot for your role, claim work with work_next, log progress, finish it, and check your inbox.",
+                }),
+            )
+        }
+        "ping" => ok_reply(&id, json!({})),
+        "tools/list" => ok_reply(&id, json!({ "tools": tools() })),
+        "tools/call" => {
+            let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
+            let args = msg.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
+            let (text, is_error) = match state.call(name, &args) {
+                Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false),
+                Err(e) => (format!("{e:#}"), true),
+            };
+            ok_reply(&id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
+        }
+        other => error_reply(&id, -32601, &format!("method not found: {other}")),
+    })
+}
+
+fn write_line(out: &mut impl Write, v: &Value) -> Result<()> {
+    writeln!(out, "{v}")?;
     out.flush()?;
     Ok(())
 }
@@ -239,7 +298,8 @@ fn reply_error(out: &mut impl Write, id: &Value, code: i64, message: &str) -> Re
 pub fn run(cfg: Config) -> Result<()> {
     let client = Client::from_config(&cfg)?;
     let heartbeat = super::parse_duration(&cfg.get_str("work.heartbeat").unwrap_or_else(|| "2m".into()))?;
-    let state = State { client, cfg, session: Arc::new(Mutex::new(None)) };
+    let default_node = cfg.get_str("node");
+    let state = State { client, cfg, session: Arc::new(Mutex::new(None)), files: true, default_node };
 
     // Keep the lease of a session this server started alive.
     {
@@ -270,39 +330,12 @@ pub fn run(cfg: Config) -> Result<()> {
         let msg: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(e) => {
-                reply_error(&mut out, &Value::Null, -32700, &format!("parse error: {e}"))?;
+                write_line(&mut out, &error_reply(&Value::Null, -32700, &format!("parse error: {e}")))?;
                 continue;
             }
         };
-        let id = msg.get("id").cloned();
-        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-        let Some(id) = id else { continue }; // a notification, e.g. notifications/initialized
-        match method {
-            "initialize" => {
-                let asked = msg.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL).to_string();
-                reply(
-                    &mut out,
-                    &id,
-                    json!({
-                        "protocolVersion": asked,
-                        "capabilities": { "tools": {} },
-                        "serverInfo": { "name": "cloudbase", "version": env!("CARGO_PKG_VERSION") },
-                        "instructions": "Cloudbase hub: join a slot for your role, claim work with work_next, log progress, finish it, and check your inbox.",
-                    }),
-                )?;
-            }
-            "ping" => reply(&mut out, &id, json!({}))?,
-            "tools/list" => reply(&mut out, &id, json!({ "tools": tools() }))?,
-            "tools/call" => {
-                let name = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
-                let args = msg.pointer("/params/arguments").cloned().unwrap_or_else(|| json!({}));
-                let (text, is_error) = match state.call(name, &args) {
-                    Ok(v) => (serde_json::to_string_pretty(&v)?, false),
-                    Err(e) => (format!("{e:#}"), true),
-                };
-                reply(&mut out, &id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))?;
-            }
-            other => reply_error(&mut out, &id, -32601, &format!("method not found: {other}"))?,
+        if let Some(answer) = handle(&state, &msg) {
+            write_line(&mut out, &answer)?;
         }
     }
     // stdin closed: end a session this server started, so its slot frees at once.

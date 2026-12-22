@@ -131,16 +131,25 @@ pub struct LogArgs {
 
 #[derive(Subcommand)]
 pub enum MsgCmd {
-    /// Send to a slot, a role (any live instance) or a task: instance:<id>, role:<role>, task:<id>, or a bare name.
+    /// Send to a slot, a role (any live instance), a task or a chat place: instance:<id>, role:<role>,
+    /// task:<id>, chat:<adapter>.<place> (posted by the chat adapter), or a bare name.
     Send {
         to: String,
         body: Vec<String>,
         #[arg(long)]
         work: Option<String>,
+        /// The task the message is about (a message to task:<id> is about that task).
+        #[arg(long)]
+        task: Option<String>,
+        /// Where answers should go, e.g. role:dispatcher or chat:discord.<channel id>.
+        #[arg(long)]
+        reply_to: Option<String>,
         /// open, personal (default) or private; a message about work is at least as sensitive as the work.
         #[arg(long)]
         sensitivity: Option<String>,
     },
+    /// Show one message by id, without marking it read.
+    Show { id: i64 },
     /// Read waiting messages for this session's slot, role and held work.
     Inbox {
         /// Look without marking them read.
@@ -480,14 +489,15 @@ pub fn log(cfg: &Config, a: LogArgs) -> Result<()> {
 pub fn msg(cfg: &Config, cmd: MsgCmd, json_out: bool) -> Result<()> {
     let c = Client::from_config(cfg)?;
     match cmd {
-        MsgCmd::Send { to, body, work, sensitivity } => {
+        MsgCmd::Send { to, body, work, task, reply_to, sensitivity } => {
             let session = client::current_session(cfg);
             if let Some(sid) = &session {
                 renew(&c, cfg, sid)?;
             }
             let v = c.post(
                 "/v1/messages",
-                &json!({ "to": to, "body": body.join(" "), "session": session, "work": work, "sensitivity": sensitivity }),
+                &json!({ "to": to, "body": body.join(" "), "session": session, "work": work, "task": task,
+                         "reply_to": reply_to, "sensitivity": sensitivity }),
             )?;
             if json_out {
                 return print_json(&v);
@@ -510,11 +520,36 @@ pub fn msg(cfg: &Config, cmd: MsgCmd, json_out: bool) -> Result<()> {
                 println!("No messages.");
             }
             for m in rows {
-                println!("[{}] {} -> {}:{}: {}", short_time(&m, "at"), s(&m, "sender"), s(&m, "to_kind"), s(&m, "to_id"), s(&m, "body"));
+                print_message(&m);
             }
+        }
+        MsgCmd::Show { id } => {
+            let v = c.get(&format!("/v1/messages/{id}"), &[])?;
+            if json_out {
+                return print_json(&v);
+            }
+            print_message(&v);
         }
     }
     Ok(())
+}
+
+/// One message: `[time] sender (author) -> to [task]: body`, then where to answer when it says.
+fn print_message(m: &Value) {
+    let author = m.get("author").and_then(Value::as_str).map(|a| format!(" ({a})")).unwrap_or_default();
+    let task = m.get("task").and_then(Value::as_str).filter(|t| *t != s(m, "to_id")).map(|t| format!(" [{t}]")).unwrap_or_default();
+    println!(
+        "[{}] #{} {}{author} -> {}:{}{task}: {}",
+        short_time(m, "at"),
+        m.get("id").and_then(Value::as_i64).unwrap_or(0),
+        s(m, "sender"),
+        s(m, "to_kind"),
+        s(m, "to_id"),
+        s(m, "body")
+    );
+    if let Some(r) = m.get("reply_to").and_then(Value::as_str) {
+        println!("    answer with: cb msg send {r} \"...\"");
+    }
 }
 
 fn print_event(e: &Value) {

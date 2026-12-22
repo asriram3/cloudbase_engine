@@ -34,17 +34,27 @@ The hub is deterministic code with no AI in it. Only the engine touches the tabl
 | `cb roster` / `cb roster add R` | list slots and who holds them; add a slot |
 | `cb work list` / `add` / `show` / `next` / `claim` / `done` / `fail` / `release` / `cancel` | the queue |
 | `cb log <text>` | record an event (`--kind log.decision`, `--work`, `--task`, `--data '{...}'`, `--sensitivity`) |
-| `cb msg send <to> <text>` | to `instance:<id>`, `role:<role>` (any one live instance), `task:<id>`, or a bare name |
+| `cb msg send <to> <text>` | to `instance:<id>`, `role:<role>` (any one live instance), `task:<id>`, `chat:<adapter>.<place>`, or a bare name (`--task`, `--reply-to`) |
 | `cb msg inbox` | read waiting messages for the slot, its role and the work it holds (`--peek` keeps them unread) |
+| `cb msg show <id>` | one message by id, without marking it read |
 | `cb events` | the record (`--kind work.*`, `--work`, `--task`, `--since`); `--follow` keeps printing new events live |
 | `cb task log <task>` | render the task's `log.md` from its events; `--write` puts it in the task folder |
-| `cb mcp` | the same operations as MCP tools for agents, on stdin/stdout |
+| `cb mcp` | the same operations as MCP tools for agents, on stdin/stdout (or over HTTP: [MCP over HTTP](#mcp-over-http)) |
 | `cb serve` | run the hub |
 | `cb hub ...` | admin straight on the database (below) |
 
 Every client command takes `--json`. `cb work add` and `cb msg send` take `--sensitivity open|personal|private` (default `personal`), and `cb work list --task <id>` lists one task's work.
 
-Events named `session.*`, `work.*`, `roster.*` and `message.*` are written by the hub itself; `cb runner` writes `runner.*`; `cb log` uses `log` or your own kinds such as `log.decision`.
+Events named `session.*`, `work.*`, `roster.*` and `message.*` are written by the hub itself; `cb runner` writes `runner.*`; incoming webhooks write `hook.*` (see `cb help hooks`); `cb log` uses `log` or your own kinds such as `log.decision`.
+
+## Messages
+
+A message goes to a slot (`instance:<id>`), a role (`role:<role>`: the first live instance to read its inbox takes it), a task (`task:<id>`: whoever holds work of that task), or a place in the chat (`chat:<adapter>.<place>`, e.g. `chat:discord.<channel id>`, which only the chat adapter reads; see `cb help chat`). Besides its text, a message can carry:
+
+- `--task <id>`: the task it is about, so it lands in that task's log (a message to `task:<id>` always is);
+- `--reply-to <recipient>`: where answers should go. Messages the chat adapter relays from people carry `reply_to: chat:discord.<channel>.<message>` and an `author` (`discord:<user id> (<name>)`); `cb msg inbox` prints `answer with: cb msg send <reply_to> "..."` under them.
+
+`cb msg show <id>` (and `GET /v1/messages/{id}`) reads one message without marking it read, up to the caller's clearance, as the chat adapter does for the `message.sent` events it posts.
 
 ## Live events
 
@@ -168,9 +178,36 @@ JSON in and out, `Authorization: Bearer <token>`; errors are `{"error": "..."}` 
 | `POST /v1/work/{id}/cancel` | |
 | `GET /v1/events`, `POST /v1/events` | `?since=&kind=&work=&task=&limit=`; `{kind?, text?, data?, session?, work?, task?, sensitivity?}` |
 | `GET /v1/events/stream` | `?after=&kind=&work=&task=`; Server-Sent Events (see [Live events](#live-events)) |
-| `POST /v1/messages` | `{to, body, session?, work?, sensitivity?}` |
+| `POST /v1/messages` | `{to, body, session?, work?, task?, reply_to?, author?, sensitivity?}` |
+| `GET /v1/messages/{id}` | one message, not marked read |
+| `GET /v1/chat/places`, `POST /v1/chat/places` | `?adapter=&kind=&key=&place=`; `{adapter, kind: project\|task\|home, key, place, parent?}`: the chat adapter's map (nodes and admins only) |
+| `GET /v1/chat/cursors/{adapter}`, `POST /v1/chat/cursors/{adapter}` | `{last_event}`: how far the chat adapter has read the events (nodes and admins only) |
 | `GET /v1/tasks/{id}/log` | `?sensitivity=&format=md\|json` |
 | `GET /v1/inbox` | `?session=&peek=` |
+| `POST /mcp`, `DELETE /mcp` | MCP over HTTP (below) |
+
+## MCP over HTTP
+
+`cb serve` also serves the MCP tools of `cb mcp` itself, at `POST /mcp` on its private address, in MCP's
+streamable HTTP transport. A runtime in a container, or on a machine without the `cb` binary, can then use the
+hub with just its URL and a token:
+
+```json
+{ "mcpServers": { "cloudbase": { "type": "http", "url": "http://hub.example:7400/mcp",
+                                 "headers": { "Authorization": "Bearer cbt_..." } } } }
+```
+
+- Every request carries `Authorization: Bearer <token>`: a node's token for a runtime (then `join` takes slots on
+  that node by default), or a user's. The tools act as that token, under its clearance, exactly as `cb mcp` does.
+- `initialize` answers with an `Mcp-Session-Id` header, which the client sends back on every later request. A
+  session belongs to the token that started it: any other token, or an unknown or expired id, gets 404, and the
+  client initializes again.
+- Answers are plain JSON, one per request (batches are refused). Notifications get 202. `GET /mcp` answers 405:
+  the hub sends nothing unasked; `events_wait` is how to wait for events.
+- `DELETE /mcp` ends the MCP session and the hub session it joined, so the slot frees at once.
+- While a client keeps calling, the hub renews the lease of the hub session it joined, every `work.heartbeat`,
+  as `cb mcp` does in the background. An MCP session unused for 30 minutes is forgotten: its lease then lapses
+  and its held work goes back to the queue. There is no session file: `join` first in each MCP session.
 
 ## Not yet
 

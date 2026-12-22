@@ -138,6 +138,8 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
         println!("  - no secrets/hub-token: on the hub, an admin runs `cb hub token issue --node {node}`;");
         println!("    save what it prints to secrets/hub-token here (mode 600). See `cb help hub`.");
     }
+    hook_secrets_step(&s, base, sets, opts.dry_run)?;
+    chat_step(&s, base, sets);
     let env = base.join(".env");
     let example = base.join(".env.example");
     if env.exists() {
@@ -240,6 +242,69 @@ fn wiki_step(s: &Steps, cfg: &Config, dry_run: bool) -> Result<()> {
         s.doing(&format!("create {}", missing.join(", ")));
     }
     Ok(())
+}
+
+/// On a machine that serves hooks (hub.hooks.listen), makes a random secret for each enabled hook
+/// that has none, in secrets/hooks/<name> (mode 600). Never prints a secret.
+fn hook_secrets_step(s: &Steps, base: &Path, sets: &[String], dry_run: bool) -> Result<()> {
+    use crate::hub::hooks;
+    let cfg = Config::load(base, sets)?;
+    let Ok(settings) = crate::hub::HubSettings::from_config(&cfg) else { return Ok(()) };
+    if settings.hooks_listen.is_none() {
+        return Ok(());
+    }
+    let hooks_base = settings.hooks_base.clone().unwrap_or_else(|| base.to_path_buf());
+    let same = hooks_base.canonicalize().ok() == base.canonicalize().ok();
+    for (name, h) in hooks::list(&hooks_base, &settings.hook_limits, &settings.default_sensitivity) {
+        let Ok(h) = h else {
+            s.note(&format!("hook {name}: its entry cannot be read; `cb doctor` says why"));
+            continue;
+        };
+        if !h.enabled || hooks::secret(&hooks_base, &name).is_some() {
+            continue;
+        }
+        let shown = format!("{}/{name}", hooks::SECRETS_DIR);
+        if !same {
+            s.note(&format!("hook {name} has no secret: create {shown} in {} (mode 600)", tilde(&hooks_base)));
+            continue;
+        }
+        s.doing(&format!("make a random secret for hook {name} in {shown} (mode 600); give it to the sender: `cat {shown}`"));
+        if !dry_run {
+            let path = hooks::secret_path(base, &name);
+            std::fs::create_dir_all(path.parent().expect("has a parent"))?;
+            util::set_mode(path.parent().expect("has a parent"), 0o700)?;
+            let bytes: [u8; 32] = rand::random();
+            std::fs::write(&path, hex::encode(bytes) + "\n")?;
+            util::set_mode(&path, 0o600)?;
+        }
+    }
+    Ok(())
+}
+
+/// When the base uses a chat adapter: says what is still needed for `cb chat`. Never asks for or
+/// writes the bot token itself; the person pastes it into the file.
+fn chat_step(s: &Steps, base: &Path, sets: &[String]) {
+    let Ok(cfg) = Config::load(base, sets) else { return };
+    if cfg.get_str("chat.adapter").as_deref() != Some("discord") {
+        return;
+    }
+    let token =
+        crate::chat::ChatSettings::from_config(&cfg).map(|c| c.token_file).unwrap_or_else(|_| base.join(crate::chat::DEFAULT_TOKEN_FILE));
+    let shown = rel(base, &token);
+    if token.exists() {
+        s.kept(&format!("{shown} exists (the Discord bot token; only the machine running `cb chat` needs it)"));
+        if util::mode(&token).is_some_and(|m| m & 0o077 != 0) {
+            s.note(&format!("{shown} can be read by others; run `chmod 600 {shown}`"));
+        }
+        return;
+    }
+    println!("  - no {shown}. On the machine that runs `cb chat` (see `cb help chat`):");
+    println!("    1. https://discord.com/developers/applications > New Application; on Bot, Reset Token and copy it.");
+    println!("    2. On Bot, turn on the Message Content intent (Server Members and Presence are not needed).");
+    println!("    3. Invite the bot: {}", crate::chat::discord::invite_url("<application id>"));
+    println!("       (the application id is on General Information).");
+    println!("    4. Save the token: paste it into {shown}, then `chmod 600 {shown}`.");
+    println!("    5. Set chat.server (the server id) and chat.allow (your user id) in config.yaml, then run `cb doctor`.");
 }
 
 /// The pointer that lets `cb` find this base from any folder. Replaced only when missing or stale.

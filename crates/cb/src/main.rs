@@ -1,6 +1,7 @@
 //! `cb`: the Cloudbase engine.
 
 mod base;
+mod chat;
 mod config;
 mod doctor;
 mod embedded;
@@ -161,6 +162,8 @@ enum Command {
         #[command(subcommand)]
         action: Option<wiki::WikiCmd>,
     },
+    /// Run the chat adapter: mirror the hub into the chat and relay people's messages to the dispatcher. Runs until stopped.
+    Chat,
     /// Start agents on this node for the work waiting for its slots. Runs until stopped.
     Runner {
         /// Start what can start now, wait for those runs to end, and exit.
@@ -309,6 +312,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Mcp => {
             let cfg = config::Config::load_or_defaults(cli.base.as_deref(), &cli.sets)?;
             hub::mcp::run(cfg)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Chat => {
+            let cfg = config::Config::load_or_defaults(cli.base.as_deref(), &cli.sets)?;
+            chat::run(&cfg)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Runner { once } => {

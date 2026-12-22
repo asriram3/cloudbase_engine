@@ -257,6 +257,9 @@ fn hub_end_to_end() {
     clearance(&env, b, u, &sam_token, &open_token);
     task_log(&env, b, u, &sam_token);
     let followers = streaming(&env, b, u, &sam_token);
+    hooks(&env, b, u, &sam_token);
+    chat_adapter(&env, u, &node_token, &sam_token);
+    mcp_over_http(&env, b, u, &node_token, &sam_token);
     runner_runs(&env, u, &node_token);
     sync_posts_events(&env, u, &node_token);
 
@@ -620,4 +623,340 @@ fn streaming(env: &Env, b: &Path, alex: &str, sam: &str) -> (Server, Server) {
     let s = wait_for(&sam_rx, "last one").join("\n");
     assert!(s.contains("live news") && !s.contains("live secret"), "streams respect clearance: {s}");
     (alex_follow, sam_follow)
+}
+
+fn hook_entry(name: &str, extra: &str) -> String {
+    format!("---\nid: {name}\ntype: hook\ntitle: {name}\ncreated: 2026-01-01\nupdated: 2026-01-01\n{extra}---\n\nA test hook.\n")
+}
+
+/// The hooks listener: a second `cb serve` on the same database, with hooks read from their own base.
+fn hooks(env: &Env, b: &Path, alex: &str, sam: &str) {
+    use hmac::{KeyInit, Mac};
+    let hb = tempfile::tempdir().unwrap();
+    let h = hb.path();
+    fs::write(h.join("config.yaml"), "version: 1\n").unwrap();
+    fs::create_dir_all(h.join("workflows/hooks")).unwrap();
+    fs::create_dir_all(h.join("secrets/hooks")).unwrap();
+    let entries = [
+        ("gh", "verify: github\nenabled: true\nevent: hook.github-push\nsensitivity: open\nproject: base\nevents: [push]\nrate: 2/m\n"),
+        ("tok", "verify: bearer\nenabled: true\nsensitivity: private\nmax_body: 64\n"),
+        ("off", "verify: bearer\nenabled: false\n"),
+        ("nosecret", "verify: bearer\nenabled: true\n"),
+        ("broken", "verify: md5\nenabled: true\n"),
+    ];
+    for (name, extra) in entries {
+        fs::write(h.join(format!("workflows/hooks/{name}.md")), hook_entry(name, extra)).unwrap();
+    }
+    for name in ["gh", "tok", "off", "broken"] {
+        fs::write(h.join(format!("secrets/hooks/{name}")), format!("secret-{name}\n")).unwrap();
+    }
+    let api = free_port();
+    let hooks_port = free_port();
+    let _server = Server(
+        env.cmd(h, "", &["serve", "--listen", &format!("127.0.0.1:{api}"), "--set", &format!("hub.hooks.listen=127.0.0.1:{hooks_port}")])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for("the hooks listener", 10, || std::net::TcpStream::connect(("127.0.0.1", hooks_port)).is_ok());
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let url = |name: &str| format!("http://127.0.0.1:{hooks_port}/hooks/{name}");
+    let sign = |secret: &str, body: &str| {
+        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        m.update(body.as_bytes());
+        format!("sha256={}", hex::encode(m.finalize().into_bytes()))
+    };
+    let github = |event: &str, body: &str, sig: &str| {
+        let r = agent
+            .post(url("gh"))
+            .header("X-GitHub-Event", event)
+            .header("X-Hub-Signature-256", sig)
+            .header("Content-Type", "application/json")
+            .send(body)
+            .unwrap();
+        r.status().as_u16()
+    };
+    let bearer = |name: &str, token: &str, body: &str| {
+        agent.post(url(name)).header("Authorization", format!("Bearer {token}")).send(body).unwrap().status().as_u16()
+    };
+
+    // Nothing but POST /hooks/<name> is served, and a missing, disabled, broken or secretless hook looks the same.
+    assert_eq!(agent.get(format!("http://127.0.0.1:{hooks_port}/v1/health")).call().unwrap().status().as_u16(), 404);
+    assert_eq!(agent.get(url("gh")).call().unwrap().status().as_u16(), 405);
+    for name in ["missing", "off", "nosecret", "broken", "..%2Fsecrets"] {
+        assert_eq!(bearer(name, &format!("secret-{name}"), "{}"), 404, "{name}");
+    }
+
+    let push = r#"{"ref":"refs/heads/main","repository":{"full_name":"someone/project"},"sender":{"login":"someone"},"head_commit":{"id":"abc","message":"Fix the parser\n\nmore"},"commits":[{}]}"#;
+    assert_eq!(github("push", push, "sha256=00"), 401, "a bad signature");
+    assert_eq!(github("push", push, &sign("secret-other", push)), 401, "the wrong secret");
+    assert_eq!(github("push", push, &sign("secret-gh", push)), 202);
+    assert_eq!(github("ping", "{}", &sign("secret-gh", "{}")), 202, "an event type not listed is accepted and dropped");
+    assert_eq!(github("push", push, &sign("secret-gh", push)), 429, "rate 2/m");
+
+    assert_eq!(bearer("tok", "wrong", "{}"), 401);
+    assert_eq!(bearer("tok", "secret-tok", &"x".repeat(100)), 413);
+    assert_eq!(bearer("tok", "secret-tok", r#"{"state":"arrived","where":"home"}"#), 202);
+
+    let ev = env.ok(b, alex, &["events", "--kind", "hook.*", "--json"]);
+    let ev: Vec<serde_json::Value> = serde_json::from_str(&ev).unwrap();
+    assert_eq!(ev.len(), 2, "{ev:?}");
+    assert_eq!(ev[0]["kind"], "hook.github-push");
+    assert_eq!(ev[0]["actor"], "hook:gh");
+    assert_eq!(ev[0]["sensitivity"], "open");
+    assert_eq!(ev[0]["data"]["repository"], "someone/project");
+    assert_eq!(ev[0]["data"]["message"], "Fix the parser…", "the first line only");
+    assert_eq!(ev[0]["data"]["project"], "base");
+    assert_eq!(ev[1]["kind"], "hook.tok");
+    assert_eq!(ev[1]["data"]["state"], "arrived");
+    let sams = env.ok(b, sam, &["events", "--kind", "hook.*"]);
+    assert!(sams.contains("hook.github-push") && !sams.contains("hook.tok"), "private hook events stay private: {sams}");
+
+    // Hook entries and secrets are read per call: disabling needs no restart.
+    fs::write(h.join("workflows/hooks/tok.md"), hook_entry("tok", "verify: bearer\nenabled: false\n")).unwrap();
+    assert_eq!(bearer("tok", "secret-tok", "{}"), 404);
+}
+
+/// A running `cb chat` with the console adapter: JSON lines in and out.
+struct ChatProc {
+    child: Server,
+    out: std::sync::mpsc::Receiver<serde_json::Value>,
+    err: std::sync::mpsc::Receiver<String>,
+}
+
+impl ChatProc {
+    fn start(env: &Env, dir: &Path, token: &str) -> ChatProc {
+        use std::io::BufRead;
+        let mut child = env.cmd(dir, token, &["chat"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let (otx, out) = std::sync::mpsc::channel();
+        let (etx, err) = std::sync::mpsc::channel();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            for l in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = otx.send(serde_json::from_str(&l).unwrap_or(serde_json::Value::String(l)));
+            }
+        });
+        std::thread::spawn(move || {
+            for l in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = etx.send(l);
+            }
+        });
+        let p = ChatProc { child: Server(child), out, err };
+        p.wait_err("following the hub's events");
+        p
+    }
+
+    fn wait_err(&self, want: &str) -> String {
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while Instant::now() < until {
+            if let Ok(l) = self.err.recv_timeout(Duration::from_millis(100)) {
+                if l.contains(want) {
+                    return l;
+                }
+                seen.push(l);
+            }
+        }
+        panic!("cb chat never said {want:?}; it said {seen:?}");
+    }
+
+    /// Reads output lines until one has `key`; returns it and the ones before it.
+    fn wait(&self, key: &str) -> (serde_json::Value, Vec<serde_json::Value>) {
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut before = Vec::new();
+        while Instant::now() < until {
+            if let Ok(v) = self.out.recv_timeout(Duration::from_millis(100)) {
+                if v.get(key).is_some() {
+                    return (v, before);
+                }
+                before.push(v);
+            }
+        }
+        let err: Vec<String> = self.err.try_iter().collect();
+        panic!("cb chat never printed {key:?}; it printed {before:?}, and on stderr {err:?}");
+    }
+
+    fn say(&mut self, line: serde_json::Value) {
+        let stdin = self.child.0.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn quiet(&self) -> Vec<serde_json::Value> {
+        let mut got = Vec::new();
+        while let Ok(v) = self.out.recv_timeout(Duration::from_millis(700)) {
+            got.push(v);
+        }
+        got
+    }
+}
+
+/// `cb chat` against the real hub, with the console adapter in place of Discord.
+fn chat_adapter(env: &Env, alex: &str, personal_node: &str, sam: &str) {
+    let cb_dir = tempfile::tempdir().unwrap();
+    let c = cb_dir.path();
+    // A node cleared for private sees that private things happened, so it can post pointers to them.
+    env.ok(c, "", &["hub", "node", "add", "chatbox", "--clearance", "private"]);
+    let o = env.cmd(c, "", &["hub", "token", "issue", "--node", "chatbox"]).output().unwrap();
+    let node = String::from_utf8(o.stdout).unwrap().trim().to_string();
+    let node = node.as_str();
+    fs::write(
+        c.join("config.yaml"),
+        "version: 1\nchat:\n  adapter: console\n  allow: [\"42\"]\n  events: [work.done, work.failed, hook.*]\n",
+    )
+    .unwrap();
+    assert!(env.fails(c, sam, &["chat"]).contains("needs a node token"), "a user token is refused");
+
+    // A node with personal clearance never even sees private messages.
+    {
+        let chat = ChatProc::start(env, c, personal_node);
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("config.yaml"), "version: 1\n").unwrap();
+        env.ok(d.path(), alex, &["msg", "send", "task:hidden-1", "--sensitivity", "private", "the", "secret"]);
+        assert!(chat.quiet().is_empty(), "nothing posted");
+    }
+    let mut chat = ChatProc::start(env, c, node);
+
+    // A message to a task makes its project's channel and the task's thread, once.
+    let d = tempfile::tempdir().unwrap();
+    let dp = d.path();
+    fs::write(dp.join("config.yaml"), "version: 1\n").unwrap();
+    fs::write(dp.join("config.local.yaml"), "node: box1\n").unwrap();
+    env.ok(dp, alex, &["work", "add", "Ship the adapter", "--role", "builder", "--id", "chatp-1", "--kind", "task", "--project", "chatp"]);
+    env.ok(dp, alex, &["msg", "send", "task:chatp-1", "hello", "thread"]);
+    let (post, before) = chat.wait("post");
+    let channel = before.iter().find(|v| v.get("channel").is_some()).expect("a channel was made");
+    assert_eq!(channel["name"], "chatp");
+    let thread = before.iter().find(|v| v.get("thread").is_some()).expect("a thread was made");
+    assert_eq!(thread["name"], "chatp-1: Ship the adapter");
+    assert_eq!(thread["channel"], channel["channel"]);
+    let t = thread["thread"].as_str().unwrap().to_string();
+    assert_eq!(post["post"], t.as_str());
+    assert_eq!(post["text"], "**user:alex**: hello thread");
+
+    // Private content stays out of the chat: only a pointer.
+    env.ok(dp, alex, &["msg", "send", "task:chatp-1", "--sensitivity", "private", "the", "secret"]);
+    let (post, before) = chat.wait("post");
+    assert!(before.is_empty(), "no new thread: {before:?}");
+    let text = post["text"].as_str().unwrap();
+    assert!(text.contains("private message") && text.contains("cb msg show") && !text.contains("secret"), "{text}");
+
+    // A person in the thread reaches the dispatcher, with the task and where to answer.
+    env.ok(dp, alex, &["roster", "add", "dispatcher"]);
+    env.ok(dp, alex, &["join", "--role", "dispatcher"]);
+    chat.say(serde_json::json!({ "place": t, "message": "m1", "user": "7", "name": "Stranger", "text": "let me in" }));
+    chat.say(serde_json::json!({ "place": "c-elsewhere", "message": "m2", "user": "42", "name": "Alex", "text": "not for the bot" }));
+    chat.say(serde_json::json!({ "place": t, "message": "m3", "user": "42", "name": "Alex", "text": "please review it" }));
+    let (ack, _) = chat.wait("ack");
+    assert_eq!(ack["ack"], "m3", "only the allowed user's message in the thread is relayed");
+    let inbox = env.ok(dp, alex, &["msg", "inbox"]);
+    assert!(inbox.contains("(console:42 (Alex)) -> role:dispatcher [chatp-1]: please review it"), "{inbox}");
+    let reply_to = format!("chat:console.{t}.m3");
+    assert!(inbox.contains(&format!("answer with: cb msg send {reply_to}")), "{inbox}");
+    assert!(!inbox.contains("let me in") && !inbox.contains("not for the bot"), "{inbox}");
+
+    // The dispatcher answers where the person wrote.
+    env.ok(dp, alex, &["msg", "send", &reply_to, "on", "it"]);
+    let (post, _) = chat.wait("post");
+    assert_eq!(post["post"], t.as_str());
+    assert_eq!(post["reply_to"], "m3");
+    assert!(post["text"].as_str().unwrap().ends_with(": on it"), "{post}");
+
+    // Chosen events go to the task's thread; others are left out.
+    env.ok(dp, alex, &["log", "--kind", "log.note", "--task", "chatp-1", "not posted"]);
+    env.ok(dp, alex, &["work", "claim", "chatp-1"]);
+    env.ok(dp, alex, &["work", "done", "chatp-1", "--result", "shipped"]);
+    let (post, before) = chat.wait("post");
+    assert_eq!(post["post"], t.as_str());
+    assert_eq!(post["text"], "✅ **chatp-1** done: shipped");
+    assert!(before.is_empty(), "{before:?}");
+    env.ok(dp, alex, &["leave"]);
+
+    // A restart picks up after the last event it handled and keeps the map.
+    drop(chat);
+    let chat = ChatProc::start(env, c, node);
+    assert!(chat.quiet().is_empty(), "nothing old is posted again");
+    env.ok(dp, alex, &["msg", "send", "task:chatp-1", "after", "restart"]);
+    let (post, before) = chat.wait("post");
+    assert!(before.is_empty() && post["post"] == t.as_str(), "the same thread: {before:?} {post}");
+
+    // Only nodes and admins read or change the map.
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let places = |token: &str| {
+        agent.get(format!("{}/v1/chat/places?adapter=console", env.url)).header("Authorization", format!("Bearer {token}")).call().unwrap()
+    };
+    assert_eq!(places(sam).status().as_u16(), 403);
+    let mut ok = places(node);
+    assert_eq!(ok.status().as_u16(), 200);
+    let map: Vec<serde_json::Value> = ok.body_mut().read_json().unwrap();
+    assert!(map.iter().any(|p| p["kind"] == "task" && p["key"] == "chatp-1" && p["place"] == t.as_str()), "{map:?}");
+    assert!(env.fails(dp, sam, &["msg", "show", "999999"]).contains("no message 999999"));
+}
+
+/// `POST /mcp` on the hub: the same tools as `cb mcp`, over HTTP with a token.
+fn mcp_over_http(env: &Env, b: &Path, alex: &str, node: &str, sam: &str) {
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let url = format!("{}/mcp", env.url);
+    let call = |token: &str, session: Option<&str>, body: serde_json::Value| {
+        let mut req = agent.post(&url).header("Accept", "application/json, text/event-stream");
+        if !token.is_empty() {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        if let Some(s) = session {
+            req = req.header("Mcp-Session-Id", s);
+        }
+        let mut r = req.send_json(&body).unwrap();
+        let status = r.status().as_u16();
+        let sid = r.headers().get("mcp-session-id").map(|v| v.to_str().unwrap().to_string());
+        let v: serde_json::Value = r.body_mut().read_json().unwrap_or(serde_json::Value::Null);
+        (status, sid, v)
+    };
+    let tool = |session: &str, id: i64, name: &str, args: serde_json::Value| {
+        let (status, _, v) = call(
+            node,
+            Some(session),
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": args } }),
+        );
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["result"]["isError"], false, "{name}: {v}");
+        serde_json::from_str::<serde_json::Value>(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let init = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "0" } } });
+
+    assert_eq!(call("", None, init.clone()).0, 401);
+    assert_eq!(call("cbt_nope", None, init.clone()).0, 401);
+    let (status, sid, v) = call(node, None, init.clone());
+    assert_eq!(status, 200);
+    assert_eq!(v["result"]["serverInfo"]["name"], "cloudbase");
+    let sid = sid.expect("initialize answers with an Mcp-Session-Id");
+    assert_eq!(call(node, Some(&sid), serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).0, 202);
+    assert_eq!(call(node, None, serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).0, 400, "a session is needed");
+    assert_eq!(
+        call(sam, Some(&sid), serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).0,
+        404,
+        "another token's session"
+    );
+    let (_, _, v) = call(node, Some(&sid), serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
+    assert!(v["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "work_next"), "{v}");
+
+    // Join on the token's own node, claim, finish.
+    let joined = tool(&sid, 3, "join", serde_json::json!({ "role": "mcpworker", "new": true }));
+    assert!(joined["instance"].as_str().unwrap().starts_with("mcpworker.claude.box1."), "{joined}");
+    tool(&sid, 4, "work_add", serde_json::json!({ "title": "Over HTTP", "role": "mcpworker", "id": "mcp-1" }));
+    let next = tool(&sid, 5, "work_next", serde_json::json!({}));
+    assert_eq!(next["work"]["id"], "mcp-1", "{next}");
+    let done = tool(&sid, 6, "work_finish", serde_json::json!({ "id": "mcp-1", "outcome": "done", "result": "fine" }));
+    assert_eq!(done["status"], "done");
+    let who = tool(&sid, 7, "whoami", serde_json::json!({}));
+    assert_eq!(who["session"], joined["session"]);
+
+    assert_eq!(agent.get(&url).header("Authorization", format!("Bearer {node}")).call().unwrap().status().as_u16(), 405);
+    let r = agent.delete(&url).header("Authorization", format!("Bearer {node}")).header("Mcp-Session-Id", &sid).call().unwrap();
+    assert_eq!(r.status().as_u16(), 204);
+    assert_eq!(call(node, Some(&sid), serde_json::json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/list" })).0, 404, "ended");
+    let roster = env.ok(b, alex, &["roster", "--json"]);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&roster).unwrap();
+    let slot = rows.iter().find(|r| r["id"] == joined["instance"]).unwrap();
+    assert!(slot["session"].is_null(), "ending the MCP session ends its hub session: {slot}");
 }
