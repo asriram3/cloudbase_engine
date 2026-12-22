@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 /// The hook itself puts a session on the roster; the service steps in after this long.
 const HOOK_GRACE: i64 = 15;
 
+/// An agent started after this round's list of terminals was made is not in it, and is not gone.
+const START_GRACE: i64 = 30;
+
 static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: libc::c_int) {
@@ -194,7 +197,7 @@ impl Service {
         let alive = match r.running() {
             Some(a) => a,
             // Known only by its terminal; while herdr cannot be asked, it counts as alive.
-            None => terminals.is_none() || terminal.is_some(),
+            None => terminals.is_none() || terminal.is_some() || local::now() - r.started < START_GRACE,
         };
         if !alive {
             if let Some(sid) = &r.session {

@@ -48,7 +48,7 @@ case "$cmd" in
     d="$H/t$n"; echo working > "$d/status"; echo "$name" > "$d/name"; : > "$d/typed"
     ( cd "$cwd" && exec env -i PATH="$PATH" HOME="$HOME" HC_TERMINAL_ID="t$n" CLAUDECODE=1 HERDR="$H" "$@" ) </dev/null >"$d/out" 2>&1 &
     echo $! > "$d/pid"
-    printf '{"address":"t%s","pid":%s,"state":"live"}\n' "$n" "$(cat "$d/pid")" ;;
+    printf '{"address":"t%s","state":"live"}\n' "$n" ;; # like the real hc, no pid
   send)
     [ -n "$HC_TERMINAL_ID" ] && fail internal "cb must not send as the terminal it runs in" 1
     [ "$1" = --json ] && shift

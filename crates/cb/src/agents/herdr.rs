@@ -235,6 +235,12 @@ impl Hc {
         if t.address.is_empty() {
             bail!("hc started the agent but did not say in which terminal");
         }
+        // hc run does not say which process it started; hc get does.
+        if t.pid.is_none() {
+            if let Ok(seen) = self.get(&t.address) {
+                return Ok(seen);
+            }
+        }
         Ok(t)
     }
 
