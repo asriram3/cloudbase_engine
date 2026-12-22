@@ -38,9 +38,13 @@ fn tools() -> Value {
           "inputSchema": obj(json!({ "id": { "type": "string" }, "outcome": { "type": "string", "enum": ["done", "failed", "release"] }, "result": { "type": "string" } }), &["id", "outcome"]) },
         { "name": "log", "description": "Record what happened as an event (defaults to the work this session holds).",
           "inputSchema": obj(json!({ "text": { "type": "string" }, "kind": { "type": "string", "description": "log (default) or e.g. log.decision" }, "work": { "type": "string" }, "task": { "type": "string" }, "data": { "type": "object" } }), &["text"]) },
-        { "name": "msg_send", "description": "Message a slot (instance:<id>), any live instance of a role (role:<role>) or a task (task:<id>).",
-          "inputSchema": obj(json!({ "to": { "type": "string" }, "body": { "type": "string" }, "work": { "type": "string" } }), &["to", "body"]) },
-        { "name": "inbox", "description": "Read waiting messages for this session's slot, role and held work.",
+        { "name": "msg_send", "description": "Message a slot (instance:<id>), any live instance of a role (role:<role>), a task (task:<id>, posted to its chat thread too) or a chat place (chat:<adapter>.<place>). To answer a message that has reply_to, send to its reply_to.",
+          "inputSchema": obj(json!({ "to": { "type": "string" }, "body": { "type": "string" }, "work": { "type": "string" },
+                                     "task": { "type": "string", "description": "The task the message is about." },
+                                     "reply_to": { "type": "string", "description": "Where answers should go." } }), &["to", "body"]) },
+        { "name": "msg_get", "description": "One message by id (e.g. from a message.sent event), without marking it read.",
+          "inputSchema": obj(json!({ "id": { "type": "integer" } }), &["id"]) },
+        { "name": "inbox", "description": "Read waiting messages for this session's slot, role and held work. A message from a person in chat has author and reply_to: answer by sending to its reply_to.",
           "inputSchema": obj(json!({ "peek": { "type": "boolean", "description": "look without marking read" } }), &[]) },
         { "name": "events", "description": "Recent events. kind: e.g. log or work.* for a family.",
           "inputSchema": obj(json!({ "kind": { "type": "string" }, "work": { "type": "string" }, "task": { "type": "string" }, "since": { "type": "integer" }, "limit": { "type": "integer" } }), &[]) },
@@ -132,8 +136,10 @@ impl State {
             )?,
             "msg_send" => c.post(
                 "/v1/messages",
-                &json!({ "to": str_arg("to"), "body": str_arg("body"), "work": str_arg("work"), "session": self.sid().ok() }),
+                &json!({ "to": str_arg("to"), "body": str_arg("body"), "work": str_arg("work"), "task": str_arg("task"),
+                         "reply_to": str_arg("reply_to"), "session": self.sid().ok() }),
             )?,
+            "msg_get" => c.get(&format!("/v1/messages/{}", a.get("id").and_then(Value::as_i64).unwrap_or(0)), &[])?,
             "inbox" => {
                 let mut q = vec![("session", self.sid()?)];
                 if a.get("peek").and_then(Value::as_bool) == Some(true) {

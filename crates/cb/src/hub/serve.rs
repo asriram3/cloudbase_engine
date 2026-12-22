@@ -1,6 +1,6 @@
 //! `cb serve`: the hub's HTTP API. JSON in and out, a bearer token on every call but /v1/health.
 
-use super::store::{Actor, EventFilter, HubError, NewEvent, NewMessage, NewWork, StartSession, Store, WorkFilter};
+use super::store::{Actor, ChatPlace, ChatPlaceQuery, EventFilter, HubError, NewEvent, NewMessage, NewWork, StartSession, Store, WorkFilter};
 use super::HubSettings;
 use anyhow::{bail, Context, Result};
 use axum::extract::{Path, Query, State};
@@ -81,6 +81,9 @@ pub fn router(store: Store, feed: super::stream::Feed) -> Router {
         .route("/v1/work/{id}/cancel", post(work_cancel))
         .route("/v1/events", get(events_list).post(events_add))
         .route("/v1/messages", post(message_send))
+        .route("/v1/messages/{id}", get(message_get))
+        .route("/v1/chat/places", get(chat_places).post(chat_place_save))
+        .route("/v1/chat/cursors/{adapter}", get(chat_cursor).post(chat_cursor_save))
         .route("/v1/inbox", get(inbox))
         .route("/v1/tasks/{id}/log", get(task_log))
         .with_state(store)
@@ -243,6 +246,36 @@ async fn events_add(State(s): State<Store>, h: HeaderMap, Json(b): Json<NewEvent
 async fn message_send(State(s): State<Store>, h: HeaderMap, Json(b): Json<NewMessage>) -> R {
     let a = auth(&s, &h).await?;
     ok(s.send(&a, b).await?)
+}
+
+async fn message_get(State(s): State<Store>, h: HeaderMap, Path(id): Path<i64>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.get_message(&a, id).await?)
+}
+
+async fn chat_places(State(s): State<Store>, h: HeaderMap, Query(q): Query<ChatPlaceQuery>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.chat_places(&a, q).await?)
+}
+
+async fn chat_place_save(State(s): State<Store>, h: HeaderMap, Json(b): Json<ChatPlace>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(s.save_chat_place(&a, b).await?)
+}
+
+async fn chat_cursor(State(s): State<Store>, h: HeaderMap, Path(adapter): Path<String>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(json!({ "adapter": adapter, "last_event": s.chat_cursor(&a, &adapter).await? }))
+}
+
+#[derive(Deserialize)]
+struct CursorBody {
+    last_event: i64,
+}
+
+async fn chat_cursor_save(State(s): State<Store>, h: HeaderMap, Path(adapter): Path<String>, Json(b): Json<CursorBody>) -> R {
+    let a = auth(&s, &h).await?;
+    ok(json!({ "adapter": adapter, "last_event": s.save_chat_cursor(&a, &adapter, b.last_event).await? }))
 }
 
 #[derive(Deserialize)]

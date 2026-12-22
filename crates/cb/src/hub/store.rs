@@ -191,6 +191,12 @@ pub struct Message {
     pub body: String,
     pub work: Option<String>,
     pub sensitivity: String,
+    /// The task the message is about, when it names one (a message to `task:<id>` always does).
+    pub task: Option<String>,
+    /// Where answers go, as a recipient: e.g. `chat:discord.<channel>.<message>`.
+    pub reply_to: Option<String>,
+    /// Who wrote it on a chat surface, e.g. `discord:<user id> (<name>)`; the sender is the adapter.
+    pub author: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -257,12 +263,18 @@ pub struct NewMessage {
     pub session: Option<String>,
     pub work: Option<String>,
     pub sensitivity: Option<String>,
+    /// The task it is about; set on its own for a message to `task:<id>`.
+    pub task: Option<String>,
+    /// Where answers should go: a recipient such as `chat:discord.<channel>.<message>`.
+    pub reply_to: Option<String>,
+    /// Who wrote it on a chat surface (short text, one line).
+    pub author: Option<String>,
 }
 
 const WORK_COLS: &str =
     "id, kind, title, role, instance, project, task, priority, status, session, result, created_by, created, updated, sensitivity";
 pub(crate) const EVENT_COLS: &str = "id, at, kind, actor, instance, session, work, task, data, sensitivity";
-const MESSAGE_COLS: &str = "id, at, sender, to_kind, to_id, body, work, sensitivity";
+const MESSAGE_COLS: &str = "id, at, sender, to_kind, to_id, body, work, sensitivity, task, reply_to, author";
 
 #[derive(Clone)]
 pub struct Store {
@@ -880,6 +892,25 @@ impl Store {
             return Err(bad("the message is empty"));
         }
         let (to_kind, to_id) = self.resolve_recipient(&req.to).await?;
+        let task = match (&to_kind[..], &req.task) {
+            ("task", _) => Some(to_id.clone()),
+            (_, Some(t)) if valid_id(t) => Some(t.clone()),
+            (_, Some(t)) => return Err(bad(format!("task {t:?} must be a task id such as base-1"))),
+            (_, None) => None,
+        };
+        let reply_to = match &req.reply_to {
+            Some(r) => {
+                let (k, v) = self.resolve_recipient(r).await?;
+                Some(format!("{k}:{v}"))
+            }
+            None => None,
+        };
+        let author = match &req.author {
+            Some(a) if a.chars().count() > 200 || a.contains(['\n', '\r']) => return Err(bad("author must be one short line")),
+            Some(a) if a.trim().is_empty() => None,
+            Some(a) => Some(a.trim().to_string()),
+            None => None,
+        };
         // A message about work is at least as sensitive as the work.
         let mut sensitivity = check_sensitivity(req.sensitivity.as_deref())?;
         if let Some(w) = &req.work {
@@ -895,7 +926,8 @@ impl Store {
         };
         let mut tx = self.pool.begin().await?;
         let m: Message = sqlx::query_as(&format!(
-            "insert into messages (sender, to_kind, to_id, body, work, sensitivity) values ($1, $2, $3, $4, $5, $6) returning {MESSAGE_COLS}"
+            "insert into messages (sender, to_kind, to_id, body, work, sensitivity, task, reply_to, author)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning {MESSAGE_COLS}"
         ))
         .bind(&sender)
         .bind(&to_kind)
@@ -903,30 +935,33 @@ impl Store {
         .bind(req.body.trim())
         .bind(&req.work)
         .bind(&sensitivity)
+        .bind(&task)
+        .bind(&reply_to)
+        .bind(&author)
         .fetch_one(&mut *tx)
         .await?;
-        let task = if to_kind == "task" { Some(to_id.as_str()) } else { None };
-        event(
-            &mut tx,
-            "message.sent",
-            &sender,
-            None,
-            req.session.as_deref(),
-            req.work.as_deref(),
-            task,
-            json!({ "message": m.id, "to": format!("{to_kind}:{to_id}") }),
-            &m.sensitivity,
-        )
+        let mut data = json!({ "message": m.id, "to": format!("{to_kind}:{to_id}") });
+        if let Some(r) = &m.reply_to {
+            data["reply_to"] = json!(r);
+        }
+        if let Some(a) = &m.author {
+            data["author"] = json!(a);
+        }
+        event(&mut tx, "message.sent", &sender, None, req.session.as_deref(), req.work.as_deref(), task.as_deref(), data, &m.sensitivity)
         .await?;
         tx.commit().await?;
         Ok(m)
     }
 
-    /// `instance:x`, `role:x` or `task:x`; a bare name is a slot if one has it, else a role in the roster, else a task.
+    /// `instance:x`, `role:x`, `task:x` or `chat:<adapter>.<place>`; a bare name is a slot if one has it,
+    /// else a role in the roster, else a task.
     async fn resolve_recipient(&self, to: &str) -> HResult<(String, String)> {
         if let Some((k, v)) = to.split_once(':') {
-            if !["instance", "role", "task"].contains(&k) {
-                return Err(bad(format!("{to:?}: send to instance:<id>, role:<role> or task:<id>")));
+            if !["instance", "role", "task", "chat"].contains(&k) {
+                return Err(bad(format!("{to:?}: send to instance:<id>, role:<role>, task:<id> or chat:<adapter>.<place>")));
+            }
+            if k == "chat" && !v.contains('.') {
+                return Err(bad(format!("{to:?}: a chat address is chat:<adapter>.<place>, e.g. chat:discord.<channel id>")));
             }
             if !valid_id(v) {
                 return Err(bad(format!("{to:?} is not a valid id")));
@@ -984,6 +1019,134 @@ impl Store {
         rows.sort_by_key(|m| m.id);
         Ok(rows)
     }
+}
+
+impl Store {
+    /// One message by id, without marking it read: for the chat adapter, which posts messages it
+    /// sees in the event record. A message above the actor's clearance is reported as missing.
+    pub async fn get_message(&self, actor: &Actor, id: i64) -> HResult<Message> {
+        let m: Option<Message> =
+            sqlx::query_as(&format!("select {MESSAGE_COLS} from messages where id = $1")).bind(id).fetch_optional(&self.pool).await?;
+        match m {
+            Some(m) if actor.may_read(&m.sensitivity) => Ok(m),
+            _ => Err(HubError::NotFound(format!("no message {id}"))),
+        }
+    }
+
+    // ---- chat places ----
+
+    fn may_chat(actor: &Actor) -> HResult<()> {
+        if actor.admin || actor.kind == "node" {
+            Ok(())
+        } else {
+            Err(HubError::Forbidden("only a node (the chat adapter's) or an admin may read or change chat places".into()))
+        }
+    }
+
+    /// Chat places of one adapter, by kind and key, or by the place itself.
+    pub async fn chat_places(&self, actor: &Actor, q: ChatPlaceQuery) -> HResult<Vec<ChatPlace>> {
+        Self::may_chat(actor)?;
+        Ok(sqlx::query_as(
+            "select adapter, kind, key, place, parent from chat_places
+             where adapter = $1 and ($2::text is null or kind = $2) and ($3::text is null or key = $3) and ($4::text is null or place = $4)
+             order by kind, key limit 1000",
+        )
+        .bind(&q.adapter)
+        .bind(&q.kind)
+        .bind(&q.key)
+        .bind(&q.place)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Saves (or replaces) where a project, task or the home channel lives in a chat.
+    pub async fn save_chat_place(&self, actor: &Actor, p: ChatPlace) -> HResult<ChatPlace> {
+        Self::may_chat(actor)?;
+        if !valid_id(&p.adapter) {
+            return Err(bad(format!("adapter {:?} must be a lowercase name such as discord", p.adapter)));
+        }
+        if !["project", "task", "home"].contains(&p.kind.as_str()) {
+            return Err(bad(format!("kind {:?} must be project, task or home", p.kind)));
+        }
+        if !valid_id(&p.key) {
+            return Err(bad(format!("key {:?} must be a project code or task id", p.key)));
+        }
+        if p.place.trim().is_empty() || p.place.len() > 200 {
+            return Err(bad("place must be the chat's id for the channel or thread"));
+        }
+        Ok(sqlx::query_as(
+            "insert into chat_places (adapter, kind, key, place, parent) values ($1, $2, $3, $4, $5)
+             on conflict (adapter, kind, key) do update set place = excluded.place, parent = excluded.parent, created = now()
+             returning adapter, kind, key, place, parent",
+        )
+        .bind(&p.adapter)
+        .bind(&p.kind)
+        .bind(&p.key)
+        .bind(&p.place)
+        .bind(&p.parent)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn chat_cursor(&self, actor: &Actor, adapter: &str) -> HResult<Option<i64>> {
+        Self::may_chat(actor)?;
+        let r: Option<(i64,)> =
+            sqlx::query_as("select last_event from chat_cursors where adapter = $1").bind(adapter).fetch_optional(&self.pool).await?;
+        Ok(r.map(|r| r.0))
+    }
+
+    pub async fn save_chat_cursor(&self, actor: &Actor, adapter: &str, last_event: i64) -> HResult<i64> {
+        Self::may_chat(actor)?;
+        if !valid_id(adapter) {
+            return Err(bad(format!("adapter {adapter:?} must be a lowercase name such as discord")));
+        }
+        sqlx::query(
+            "insert into chat_cursors (adapter, last_event) values ($1, $2)
+             on conflict (adapter) do update set last_event = excluded.last_event, updated = now()",
+        )
+        .bind(adapter)
+        .bind(last_event)
+        .execute(&self.pool)
+        .await?;
+        Ok(last_event)
+    }
+
+    // ---- hooks ----
+
+    /// Records an accepted incoming webhook as an event, with actor `hook:<name>`. The caller (the
+    /// hooks listener) has already checked the hook's signature and that `kind` starts with `hook.`.
+    pub async fn record_hook(&self, name: &str, kind: &str, task: Option<&str>, data: Value, sensitivity: &str) -> HResult<Event> {
+        if !kind.starts_with("hook.") || !kind.split('.').all(valid_id) {
+            return Err(bad(format!("hook event kind {kind:?} must be hook.<words>")));
+        }
+        let sensitivity = check_sensitivity(Some(sensitivity))?;
+        let mut tx = self.pool.begin().await?;
+        let e = event(&mut tx, kind, &format!("hook:{name}"), None, None, None, task, data, &sensitivity).await?;
+        tx.commit().await?;
+        Ok(e)
+    }
+}
+
+/// Where a project, task or the home channel lives in one chat adapter.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, PartialEq, Eq)]
+pub struct ChatPlace {
+    pub adapter: String,
+    /// project, task or home.
+    pub kind: String,
+    /// The project code, the task id, or `home`.
+    pub key: String,
+    /// The chat's own id for the channel or thread.
+    pub place: String,
+    /// For a thread, its channel.
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ChatPlaceQuery {
+    pub adapter: String,
+    pub kind: Option<String>,
+    pub key: Option<String>,
+    pub place: Option<String>,
 }
 
 /// A task's log.md, rendered by the hub from its events.
