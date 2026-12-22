@@ -237,11 +237,6 @@ impl Registry {
         self.relations.values().find(|r| !r.symmetric && r.reverse_name() == name && r.id != name)
     }
 
-    /// Every type that is `ty` or extends it.
-    pub fn subtypes(&self, ty: &str) -> Vec<String> {
-        self.types.keys().filter(|t| self.is_a(t, ty)).cloned().collect()
-    }
-
     pub fn resolve(&self, id: &str) -> Option<Resolved> {
         let mut chain = Vec::new();
         let mut seen = BTreeSet::new();

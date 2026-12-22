@@ -15,6 +15,7 @@ mod runner;
 mod setup;
 mod types;
 mod util;
+mod wiki;
 mod workspace;
 
 use anyhow::{Context, Result};
@@ -55,9 +56,9 @@ enum Command {
         #[arg(long)]
         strict: bool,
     },
-    /// List the types, or show one with its fields.
+    /// List the types and relationships, or show one with its fields.
     Types {
-        /// A type id, e.g. ticket.
+        /// A type or relationship id, e.g. ticket or lives_in.
         id: Option<String>,
     },
     /// Create a new base from the generic starter template. Never overwrites a file.
@@ -140,6 +141,11 @@ enum Command {
     },
     /// Serve the hub's operations to an agent over MCP (stdin/stdout).
     Mcp,
+    /// The wiki: capture, query, show, lint, rename, index, ingest and rules. See `cb help wiki`.
+    Wiki {
+        #[command(subcommand)]
+        action: Option<wiki::WikiCmd>,
+    },
     /// Start agents on this node for the work waiting for its slots. Runs until stopped.
     Runner {
         /// Start what can start now, wait for those runs to end, and exit.
@@ -286,6 +292,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             runner::run(&cfg, once)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Wiki { action } => {
+            let (base, _) = base::find(cli.base.as_deref())?;
+            let cfg = config::Config::load(&base, &cli.sets)?;
+            Ok(ok(wiki::run(&cfg, action)?))
+        }
         Command::Doctor => {
             let (base, by) = base::find(cli.base.as_deref())?;
             Ok(ok(doctor::run(&base, by, &cli.sets)))
@@ -309,9 +320,27 @@ fn show_types(reg: &types::Registry, id: Option<&str>) -> Result<()> {
                 let src = if t.overrides_engine { format!("{} (replaces the engine's)", t.source) } else { t.source.clone() };
                 println!("{:<14} {:<10} {}", t.id, parent, src);
             }
+            println!("\n{:<14} {:<14} {:<30} DEFINED IN", "RELATION", "REVERSE", "CONNECTS");
+            for r in reg.relations.values() {
+                let side = |v: &[String]| if v.is_empty() { "any".to_string() } else { v.join("|") };
+                let src = if r.overrides_engine { format!("{} (replaces the engine's)", r.source) } else { r.source.clone() };
+                println!("{:<14} {:<14} {:<30} {}", r.id, r.reverse_name(), format!("{} -> {}", side(&r.from), side(&r.to)), src);
+            }
+        }
+        Some(id) if !reg.types.contains_key(id) && reg.relations.contains_key(id) => {
+            let r = &reg.relations[id];
+            let side = |v: &[String]| if v.is_empty() { "any entry".to_string() } else { v.join(", ") };
+            println!("{} ({id}), a relationship", r.title.clone().unwrap_or_else(|| id.to_string()));
+            println!("defined in: {}", r.source);
+            println!("from:       {}", side(&r.from));
+            println!("to:         {}", side(&r.to));
+            println!("reverse:    {}{}", r.reverse_name(), if r.symmetric { " (symmetric)" } else { " (computed, never written)" });
+            if !r.meaning.is_empty() {
+                println!("meaning:    {}", r.meaning);
+            }
         }
         Some(id) => {
-            let t = reg.types.get(id).with_context(|| format!("no type `{id}`; `cb types` lists them"))?;
+            let t = reg.types.get(id).with_context(|| format!("no type or relation `{id}`; `cb types` lists them"))?;
             let r = reg.resolve(id).expect("known type resolves");
             println!("{} ({})", t.title.clone().unwrap_or_else(|| id.to_string()), id);
             println!("defined in: {}", t.source);
