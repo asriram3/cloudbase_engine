@@ -184,8 +184,11 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
     let cfg = Config::load(base, sets)?;
     workspace_step(&s, &cfg, planned_root.as_deref(), opts.dry_run)?;
 
-    println!("\nChecks");
+    println!("\nThe wiki's folders (cb help wiki)");
     let cfg = Config::load(base, sets)?;
+    wiki_step(&s, &cfg, opts.dry_run)?;
+
+    println!("\nChecks");
     let findings = config::check(&cfg);
     let (e, w) = (count(&findings, Level::Error), count(&findings, Level::Warning));
     if e + w == 0 {
@@ -205,6 +208,28 @@ pub fn run(base: &Path, sets: &[String], opts: &Options) -> Result<()> {
 
     println!("\nNot built yet (later engine versions add them here): tokens into secrets/, registering with the hub, `cb agents sync`, the tour.");
     println!("Run `cb doctor` any time to check this machine.");
+    Ok(())
+}
+
+/// The wiki's folders, each with a `.gitkeep` so git keeps it while it is empty. Never touches what is there.
+fn wiki_step(s: &Steps, cfg: &Config, dry_run: bool) -> Result<()> {
+    let mut missing = Vec::new();
+    for rel in crate::wiki::folders(cfg) {
+        let dir = cfg.base.join(&rel);
+        if dir.is_dir() {
+            continue;
+        }
+        missing.push(rel.clone());
+        if !dry_run {
+            std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+            std::fs::write(dir.join(".gitkeep"), "")?;
+        }
+    }
+    if missing.is_empty() {
+        s.kept(&format!("{}/ has entries/, sources/inbox/ and sources/research/", crate::wiki::wiki_rel(cfg)));
+    } else {
+        s.doing(&format!("create {}", missing.join(", ")));
+    }
     Ok(())
 }
 

@@ -17,7 +17,9 @@
 7. **Workspace instructions:** writes `AGENTS.md` and `CLAUDE.md` in the repos root, so coding agents started in
    any project repo know the base, and links `~/.codex/AGENTS.md` to them when Codex has none of its own. Never
    overwrites a file it did not generate. See `cb help workspace`.
-8. **Checks:** runs `cb config check` and `cb lint` and summarises them.
+8. **Wiki folders:** creates any missing `data/wiki/entries/`, `sources/inbox/` and `sources/research/`, each with a
+   `.gitkeep` (see `cb help wiki`).
+9. **Checks:** runs `cb config check` and `cb lint` and summarises them.
 
 Later engine versions add: asking for tokens into `secrets/`, registering the node with the hub,
 `cb agents sync`, and the tour.

@@ -31,6 +31,13 @@ work:
   keys:
     lease: { type: duration, description: How long a claim lasts without a heartbeat. }
     heartbeat: { type: duration }
+wiki:
+  type: map
+  description: "The wiki's tools, `cb wiki`. See `cb help wiki`."
+  keys:
+    max_words: { type: integer, description: "Entries longer than this are flagged as ones to split (default 400)." }
+    duplicate_score: { type: integer, description: "Percentage of shared words from which two names count as likely duplicates (default 70)." }
+    draft_areas: { type: list, description: "Areas whose new entries are private drafts waiting for approval (default [health, finance])." }
 budgets:
   type: map
   keys:

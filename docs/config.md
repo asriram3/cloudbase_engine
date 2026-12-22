@@ -35,6 +35,7 @@ Maps merge key by key; anything else is replaced whole.
 | `sensitivity.default` | either | `open`, `personal` or `private`. |
 | `apps.<name>` | either | Each app's own settings. |
 | `lint.exclude`, `lint.not_entries` | either | What `cb lint` skips. |
+| `wiki.max_words`, `wiki.duplicate_score`, `wiki.draft_areas` | either | The wiki's oversized-entry limit (400 words), how alike names must be to count as duplicates (70%), and the areas whose new entries are private drafts (health, finance). See `cb help wiki`. |
 | `node` | config.local.yaml | This machine's node, matching `fleet/nodes/<node>.md`. |
 | `repos.root`, `repos.paths` | config.local.yaml | Where repos are cloned on this machine. |
 | `workspace.enabled`, `workspace.extra`, `workspace.codex` | either | The workspace instruction files `cb setup` writes, the base's own additions to them, and the Codex link. See `cb help workspace`. |

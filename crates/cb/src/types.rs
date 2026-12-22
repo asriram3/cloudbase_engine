@@ -1,5 +1,6 @@
 //! Types as classes: each type extends a parent, requires and recommends fields, and may have kinds.
 //! The engine ships default types; any base entry with `type: type` adds one or replaces the engine's.
+//! Relationships work the same way: entries of type `relation`, in `data/types/relations/`.
 
 use crate::embedded::DEFAULTS;
 use crate::entries::{self, Entry};
@@ -35,9 +36,37 @@ pub struct TypeDef {
     pub fields: BTreeMap<String, FieldSpec>,
     pub kinds: BTreeMap<String, Kind>,
     pub file: Option<String>,
+    pub default_sensitivity: Option<String>,
     /// "engine" or the base-relative path of the definition.
     pub source: String,
     pub overrides_engine: bool,
+}
+
+/// A relationship: a front-matter field holding links, with the types it connects and its computed reverse.
+#[derive(Debug, Clone)]
+pub struct Relation {
+    pub id: String,
+    pub title: Option<String>,
+    /// Types whose entries may hold the field; empty means any.
+    pub from: Vec<String>,
+    /// Types its links may point at; empty means any.
+    pub to: Vec<String>,
+    pub reverse: Option<String>,
+    pub symmetric: bool,
+    /// The first paragraph of the definition's body.
+    pub meaning: String,
+    pub source: String,
+    pub overrides_engine: bool,
+}
+
+impl Relation {
+    /// The name the relationship has when read from the target's side.
+    pub fn reverse_name(&self) -> String {
+        if self.symmetric {
+            return self.id.clone();
+        }
+        self.reverse.clone().unwrap_or_else(|| format!("{}_of", self.id))
+    }
 }
 
 /// A type with its parents folded in.
@@ -49,11 +78,13 @@ pub struct Resolved {
     pub fields: BTreeMap<String, FieldSpec>,
     pub kinds: BTreeMap<String, Kind>,
     pub file: Option<String>,
+    pub default_sensitivity: Option<String>,
 }
 
 #[derive(Debug, Default)]
 pub struct Registry {
     pub types: BTreeMap<String, TypeDef>,
+    pub relations: BTreeMap<String, Relation>,
 }
 
 fn str_list(v: Option<&Value>) -> Vec<String> {
@@ -130,9 +161,26 @@ pub fn from_entry(e: &Entry, source: &str) -> Option<TypeDef> {
         fields: field_specs(m.get("fields")),
         kinds: kinds(m.get("kinds")),
         file: opt_str(m, "file"),
+        default_sensitivity: opt_str(m, "default_sensitivity"),
         source: source.to_string(),
         overrides_engine: false,
         id,
+    })
+}
+
+pub fn relation_from_entry(e: &Entry, source: &str) -> Option<Relation> {
+    let m = e.front.as_ref()?;
+    let meaning = e.body.split("\n\n").map(str::trim).find(|p| !p.is_empty() && !p.starts_with('#')).unwrap_or("");
+    Some(Relation {
+        id: e.id()?.to_string(),
+        title: opt_str(m, "title"),
+        from: str_list(m.get("from")),
+        to: str_list(m.get("to")),
+        reverse: opt_str(m, "reverse").filter(|x| !x.is_empty()),
+        symmetric: m.get("symmetric").and_then(Value::as_bool).unwrap_or(false),
+        meaning: meaning.split_whitespace().collect::<Vec<_>>().join(" "),
+        source: source.to_string(),
+        overrides_engine: false,
     })
 }
 
@@ -146,6 +194,13 @@ impl Registry {
             let t = from_entry(&e, "engine").unwrap_or_else(|| panic!("engine type {} has no id", e.rel));
             r.types.insert(t.id.clone(), t);
         }
+        let rels = DEFAULTS.get_dir("types/relations").expect("engine default relations are in the build");
+        for f in rels.files() {
+            let text = f.contents_utf8().expect("default relations are UTF-8");
+            let e = entries::parse(f.path().to_string_lossy().into_owned(), text);
+            let rel = relation_from_entry(&e, "engine").unwrap_or_else(|| panic!("engine relation {} has no id", e.rel));
+            r.relations.insert(rel.id.clone(), rel);
+        }
         r
     }
 
@@ -158,7 +213,28 @@ impl Registry {
                 r.types.insert(t.id.clone(), t);
             }
         }
+        for e in base_entries.iter().filter(|e| e.type_name() == Some("relation")) {
+            if let Some(mut rel) = relation_from_entry(e, &e.rel) {
+                rel.overrides_engine = r.relations.get(&rel.id).is_some_and(|old| old.source == "engine");
+                r.relations.insert(rel.id.clone(), rel);
+            }
+        }
         r
+    }
+
+    /// Whether type `ty` is `ancestor` or extends it, through any number of parents.
+    pub fn is_a(&self, ty: &str, ancestor: &str) -> bool {
+        ancestor == ROOT || self.resolve(ty).is_some_and(|r| r.chain.iter().any(|c| c == ancestor))
+    }
+
+    /// Whether `ty` is any of `allowed` (an empty list allows every type).
+    pub fn is_any(&self, ty: &str, allowed: &[String]) -> bool {
+        allowed.is_empty() || allowed.iter().any(|a| a == "any" || self.is_a(ty, a))
+    }
+
+    /// The relation whose computed reverse is called `name`, unless it is symmetric.
+    pub fn reverse_of(&self, name: &str) -> Option<&Relation> {
+        self.relations.values().find(|r| !r.symmetric && r.reverse_name() == name && r.id != name)
     }
 
     pub fn resolve(&self, id: &str) -> Option<Resolved> {
@@ -205,6 +281,9 @@ impl Registry {
             if t.file.is_some() {
                 r.file = t.file.clone();
             }
+            if t.default_sensitivity.is_some() {
+                r.default_sensitivity = t.default_sensitivity.clone();
+            }
         }
         r.recommended.retain(|f| !r.required.contains(f));
         Some(r)
@@ -236,6 +315,57 @@ impl Registry {
             }
             if t.overrides_engine {
                 out.push(Finding::info("overrides-engine", path, format!("replaces the engine's `{}` type", t.id)));
+            }
+        }
+        out.extend(self.check_relations());
+        out
+    }
+
+    /// Problems in relationship definitions: unknown types, reverses that clash, and fields they shadow.
+    fn check_relations(&self) -> Vec<Finding> {
+        let mut out = Vec::new();
+        let mut reverses: BTreeMap<String, &str> = BTreeMap::new();
+        for rel in self.relations.values() {
+            let path = (rel.source != "engine").then_some(rel.source.as_str());
+            for t in rel.from.iter().chain(&rel.to) {
+                if t != "any" && !self.types.contains_key(t) {
+                    out.push(Finding::warning(
+                        "relation-type",
+                        path,
+                        format!("relation `{}` connects type `{t}`, which is not a type", rel.id),
+                    ));
+                }
+            }
+            if rel.reverse.is_none() && !rel.symmetric {
+                out.push(Finding::warning(
+                    "relation-reverse",
+                    path,
+                    format!("relation `{}` names no `reverse`; its reverse is shown as `{}`", rel.id, rel.reverse_name()),
+                ));
+            }
+            if rel.overrides_engine {
+                out.push(Finding::info("overrides-engine", path, format!("replaces the engine's `{}` relation", rel.id)));
+            }
+            if rel.symmetric {
+                continue;
+            }
+            let rev = rel.reverse_name();
+            if let Some(other) = self.relations.get(&rev).filter(|o| o.id != rel.id) {
+                out.push(Finding::error(
+                    "relation-reverse",
+                    path,
+                    format!(
+                        "relation `{}` has reverse `{rev}`, which is also the relation `{}`; choose another reverse name",
+                        rel.id, other.id
+                    ),
+                ));
+            }
+            if let Some(first) = reverses.insert(rev.clone(), &rel.id) {
+                out.push(Finding::error(
+                    "relation-reverse",
+                    path,
+                    format!("relations `{first}` and `{}` both have the reverse `{rev}`", rel.id),
+                ));
             }
         }
         out

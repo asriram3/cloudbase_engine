@@ -51,6 +51,15 @@ workspace:
   # Link ~/.codex/AGENTS.md to the generated file when Codex is installed and has none of its own.
   codex: true
 
+# The wiki in <paths.data>/wiki: `cb wiki`. See `cb help wiki`.
+wiki:
+  # Entries longer than this many words are flagged by `cb wiki lint` as ones to split.
+  max_words: 400
+  # From how alike two names are (a percentage of shared words) entries count as likely duplicates.
+  duplicate_score: 70
+  # New entries in these areas are private drafts that wait for the user's approval.
+  draft_areas: [health, finance]
+
 budgets:
   reserve: 20%
 

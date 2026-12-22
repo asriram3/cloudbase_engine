@@ -3,8 +3,9 @@ id: learning
 type: type
 title: Learning
 created: 2026-12-18
-updated: 2026-12-18
+updated: 2026-12-22
 sensitivity: open
+extends: statement
 recommended: [agent]
 fields:
   agent: { format: link }
