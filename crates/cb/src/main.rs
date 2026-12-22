@@ -5,6 +5,7 @@ mod config;
 mod doctor;
 mod embedded;
 mod entries;
+mod graph;
 mod help;
 mod hub;
 mod init;
