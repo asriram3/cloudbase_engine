@@ -258,6 +258,7 @@ fn hub_end_to_end() {
     task_log(&env, b, u, &sam_token);
     let followers = streaming(&env, b, u, &sam_token);
     runner_runs(&env, u, &node_token);
+    sync_posts_events(&env, u, &node_token);
 
     // Open streams do not hold up a graceful stop.
     let mut server = server;
@@ -270,6 +271,26 @@ fn hub_end_to_end() {
     drop(followers);
 
     drop(server);
+}
+
+/// `cb sync` tells the hub when it moved the base (base.synced, with the node and commit).
+fn sync_posts_events(env: &Env, u: &str, node: &str) {
+    let d = tempfile::tempdir().unwrap();
+    let (remote, b) = (d.path().join("remote.git"), d.path().join("b"));
+    git(d.path(), &["init", "-q", "--bare", "-b", "main", remote.to_str().unwrap()]);
+    git(d.path(), &["clone", "-q", remote.to_str().unwrap(), b.to_str().unwrap()]);
+    fs::write(b.join("config.yaml"), "version: 1\n").unwrap();
+    fs::write(b.join("config.local.yaml"), "node: box1\n").unwrap();
+    fs::write(b.join(".gitignore"), "/config.local.yaml\n/.env\n/secrets/\n/.cb/\n").unwrap();
+    git(&b, &["add", "-A"]);
+    git(&b, &["commit", "-q", "-m", "start"]);
+    let o = env.cmd(&b, node, &["sync"]).env("CB_SYNC_NO_SCHEDULER", "1").output().unwrap();
+    assert!(o.status.success() && text(&o).contains("posted base.synced to the hub"), "{}", text(&o));
+    let events = env.ok(&b, u, &["events", "--kind", "base.synced", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&events).unwrap();
+    let e = &v.as_array().unwrap()[0];
+    assert_eq!(e["data"]["node"], "box1", "{e}");
+    assert_eq!(e["data"]["pushed"], 1, "{e}");
 }
 
 /// The fake runtime: records its prompt, flags two runs at once, then acts on a word in the title.
