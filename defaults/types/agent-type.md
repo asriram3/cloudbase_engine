@@ -5,6 +5,7 @@ title: Agent type
 created: 2026-12-18
 updated: 2026-12-18
 sensitivity: open
+file: AGENT.md
 recommended: [clearance]
 fields:
   clearance: { values: [open, personal, private] }
