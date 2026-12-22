@@ -1,0 +1,19 @@
+# Links one account's agents to the hub: `cb agent serve`. See `cb help agents`.
+# `cb setup` writes and starts this unit itself when agents.serve is true; this is the same by hand.
+# Install, as the account whose agents it looks after (never root): edit the paths below, copy to
+# ~/.config/systemd/user/, then `systemctl --user daemon-reload && systemctl --user enable --now cb-agents`.
+# On a server where the account does not stay logged in, an admin runs `loginctl enable-linger <account>`.
+# After updating cb: `systemctl --user restart cb-agents`.
+[Unit]
+Description=Cloudbase: link this account's agents to the hub (cb agent serve)
+
+[Service]
+# %h is the account's home. The base needs secrets/hub-token (this node's token) and `node:` in config.local.yaml.
+ExecStart=/usr/local/bin/cb --base %h/dev/base agent serve
+Restart=always
+RestartSec=5
+# Stopping the service must not stop agents.
+KillMode=process
+
+[Install]
+WantedBy=default.target

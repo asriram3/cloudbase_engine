@@ -22,6 +22,9 @@
   one-line `cb wiki lint` summary (warnings only; see `cb help wiki`);
 - sync (see `cb help sync`): whether it is enabled, the timer installed, up to date and running, the age of the
   last successful sync (a warning past three intervals), a failed last run, and a conflict waiting (warnings);
+- agents (see `cb help agents`): herdr's `hc` found and its core answering, cb's hooks in Claude Code's settings
+  when `agents.auto_join` is on, the `cb agent serve` service installed and running when `agents.serve` is on, who
+  may start agents here, and that the hub knows the tree (warnings);
 - `cb lint`: errors and warnings across all entries.
 
 It exits with 1 if anything failed. Run it after `cb setup`, after an upgrade, or whenever something seems off.
